@@ -32,3 +32,18 @@ func TestDenialIsScopedToOneCredential(t *testing.T) {
 		t.Fatal("recovery must leave the old credential rejected")
 	}
 }
+
+func TestCredentialCopiesShareDenial(t *testing.T) {
+	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	original := NewCredential(now.Add(time.Hour))
+	before := original
+	if !before.CanAttempt(now) {
+		t.Fatal("valid credential copy should allow an attempt")
+	}
+
+	before.Reject()
+	after := original
+	if original.CanAttempt(now) || before.CanAttempt(now) || after.CanAttempt(now) {
+		t.Fatal("all copies of the same credential must observe the denial")
+	}
+}
