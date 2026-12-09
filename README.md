@@ -12,7 +12,7 @@
 
 ## نسخهٔ مرجع
 
-مستندات از [handoff در کامیت 7cada34](https://github.com/matricateam/riton-hackathon-id-2026-preparing/blob/7cada3484e5fb5d09d11fd8bd2c6966d807a9f46/handoff/launch.md) منتقل شده‌اند. قرارداد HTTP/JSON و Fixtureهای اجرایی را [مخزن Control Plane](https://github.com/matricateam/matrica-control) در MAT-001 منتشر می‌کند. نسخهٔ handoff برای مرور طراحی و آماده‌سازی آزمون‌هاست. پیش از اتصال کلاینت به API، نسخهٔ منتشرشدهٔ قرارداد باید در MAT-003 ثبت شود.
+مستندات از [handoff در کامیت 42e671d](https://github.com/matricateam/riton-hackathon-id-2026-preparing/blob/42e671d908b529808274c6310fbdc4958d143c72/handoff/launch.md) منتقل شده‌اند. قرارداد HTTP/JSON و Fixtureهای اجرایی را [مخزن Control Plane](https://github.com/matricateam/matrica-control) در MAT-001 منتشر می‌کند. نسخهٔ handoff برای مرور طراحی و آماده‌سازی آزمون‌هاست. پیش از اتصال کلاینت به API، نسخهٔ منتشرشدهٔ قرارداد باید در MAT-003 ثبت شود.
 
 ## اعتبارسنجی بسته
 
