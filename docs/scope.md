@@ -1,6 +1,6 @@
 # دامنهٔ جاری دموی ۴۸ساعتهٔ ماتریکا
 
-توسعه‌دهنده‌ها فرانت‌اند و API را روی دو دستگاه جدا اجرا می‌کنند. QA از دستگاه سوم و یک اتصال اینترنتی، اپلیکیشن را با مرورگر باز می‌کند. تیم در Dashboard وضعیت Node، Tunnel و Resource، زمان درخواست و نتیجهٔ دسترسی را می‌بیند. این سند دامنهٔ اجرایی پس از بازبینی PR #2 را ثبت می‌کند. [پروپوزال اولیه](https://github.com/matricateam/riton-hackathon-id-2026-preparing/blob/7cada3484e5fb5d09d11fd8bd2c6966d807a9f46/proposal/matrica-hackathon-proposal.fa.html#n13) · [تصمیم دامنه و استقرار](adr/0004-demo-delivery.md)
+توسعه‌دهنده‌ها فرانت‌اند و API را روی دو دستگاه جدا اجرا می‌کنند. QA از دستگاه سوم و یک اتصال اینترنتی، اپلیکیشن را با مرورگر باز می‌کند. تیم در Dashboard وضعیت Node، Tunnel و Resource، زمان درخواست و نتیجهٔ دسترسی را می‌بیند. این سند دامنهٔ اجرایی پس از بازبینی [PR #2](https://github.com/matricateam/riton-hackathon-id-2026-preparing/pull/2) را ثبت می‌کند. [پروپوزال اولیه](https://github.com/matricateam/riton-hackathon-id-2026-preparing/blob/7cada3484e5fb5d09d11fd8bd2c6966d807a9f46/proposal/matrica-hackathon-proposal.fa.html#n13) · [تصمیم دامنه و استقرار](adr/0004-demo-delivery.md)
 
 ## ترتیب تحویل و معیار پذیرش
 
