@@ -4,6 +4,8 @@
 
 ## شروع کار
 
+- [معماری اجرایی Agent](docs/architecture/agent-runtime.md) مرز اجزا و مسیر آزمون را توضیح می‌دهد. برای ساخت و آزمون مدل نشست از ریشهٔ مخزن `go build ./...` و `go test ./...` را اجرا کنید.
+
 - [جریان ثبت و بازیابی](docs/architecture/agent-enrollment.md) و [پروتکل و Fixtureهای نمونه](docs/architecture/agent-enrollment-protocol.md) رفتار مورد انتظار را توضیح می‌دهند.
 - [دامنهٔ دمو](docs/scope.md) و [پشتهٔ فنی](docs/architecture/technology-stack.md) ترتیب تحویل و مرز Agent و Gateway را مشخص می‌کنند.
 - [فرایند تیم](docs/development/process.md) و [راهنمای همکاری](AGENTS.md) برای برداشتن Issue و تحویل PR هستند.
