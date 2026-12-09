@@ -1,0 +1,36 @@
+name: Task
+description: A reviewable piece of work with explicit acceptance evidence.
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: Who needs this and what should work after delivery?
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: List the observable outcomes that a reviewer can verify.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope
+      description: Name affected areas, shared contracts and exclusions.
+    validations:
+      required: true
+  - type: textarea
+    id: tests
+    attributes:
+      label: Verification
+      description: Describe the tests or manual checks and expected evidence.
+    validations:
+      required: true
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Depends on
+      description: Use one bullet per dependency. Use a full issue URL for another repository.
