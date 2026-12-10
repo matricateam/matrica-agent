@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -18,6 +19,8 @@ import (
 	"go.opentelemetry.io/otel"
 	metricpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	metricdata "go.opentelemetry.io/proto/otlp/metrics/v1"
+	tracedata "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -28,11 +31,14 @@ func TestTunnelHealthAndTelemetry(t *testing.T) {
 	const traceID = "9ffc458b19d744959c34afb8a06c2f66"
 	const parentID = "9f1e2d3c4b5a6789"
 	const private = "private-fixture-marker"
-	exports := make(chan string, 16)
+	exports := make(chan string, 2)
+	release := make(chan struct{})
+	var traceSeen, metricsSeen, released sync.Once
+	releaseExports := func() { released.Do(func() { close(release) }) }
 	gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" || r.Header.Get("Authorization") != "Bearer "+private ||
 			r.Header.Get("X-Matrica-Credential-Id") != "test-device" ||
-			r.Header.Get("Content-Type") != "application/x-protobuf" {
+			r.Header.Get("Content-Type") != "application/x-protobuf" || r.Header.Get("Content-Encoding") != "" {
 			t.Error("invalid OTLP authentication or content type")
 		}
 		body, err := io.ReadAll(r.Body)
@@ -48,10 +54,11 @@ func TestTunnelHealthAndTelemetry(t *testing.T) {
 			for _, rs := range batch.ResourceSpans {
 				for _, ss := range rs.ScopeSpans {
 					for _, span := range ss.Spans {
-						if span.Name == "agent.proxy" &&
+						if ss.Scope.GetName() == "matrica.agent" &&
+							span.Name == "matrica.agent.resource.request" && span.Kind == tracedata.Span_SPAN_KIND_CLIENT &&
 							fmt.Sprintf("%x", span.TraceId) == traceID &&
 							fmt.Sprintf("%x", span.ParentSpanId) == parentID {
-							exports <- "trace"
+							traceSeen.Do(func() { exports <- "trace" })
 						}
 					}
 				}
@@ -64,8 +71,11 @@ func TestTunnelHealthAndTelemetry(t *testing.T) {
 			for _, rm := range batch.ResourceMetrics {
 				for _, sm := range rm.ScopeMetrics {
 					for _, metric := range sm.Metrics {
-						if metric.Name == "matrica.agent.operations" {
-							exports <- "metrics"
+						if sm.Scope.GetName() == "matrica.agent" &&
+							metric.Name == "matrica.agent.resource.requests" && metric.Unit == "{request}" &&
+							metric.GetSum().GetIsMonotonic() &&
+							metric.GetSum().GetAggregationTemporality() == metricdata.AggregationTemporality_AGGREGATION_TEMPORALITY_DELTA {
+							metricsSeen.Do(func() { exports <- "metrics" })
 						}
 					}
 				}
@@ -74,9 +84,16 @@ func TestTunnelHealthAndTelemetry(t *testing.T) {
 			t.Error("unexpected OTLP path")
 		}
 		// The ingress remains available while its Collector is down.
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Retry-After", "60")
 		http.Error(w, "collector unavailable", http.StatusServiceUnavailable)
 	}))
 	defer gateway.Close()
+	defer releaseExports()
 
 	telemetry, err := newTelemetry(ctx, gateway.URL, "test-device", private,
 		gateway.Client().Transport.(*http.Transport).Clone())
@@ -170,12 +187,9 @@ func TestTunnelHealthAndTelemetry(t *testing.T) {
 
 	checkHealth("ready")
 	request(http.StatusAccepted, "")
-	if err := telemetry.Traces.ForceFlush(ctx); err == nil {
-		t.Error("expected trace export to encounter the simulated Collector outage")
-	}
-	if err := telemetry.Metrics.ForceFlush(ctx); err == nil {
-		t.Error("expected metric export to encounter the simulated Collector outage")
-	}
+	flush := make(chan error, 2)
+	go func() { flush <- telemetry.Traces.ForceFlush(ctx) }()
+	go func() { flush <- telemetry.Metrics.ForceFlush(ctx) }()
 	seen := map[string]bool{}
 	for !seen["trace"] || !seen["metrics"] {
 		select {
@@ -186,6 +200,12 @@ func TestTunnelHealthAndTelemetry(t *testing.T) {
 		}
 	}
 	request(http.StatusAccepted, "")
+	releaseExports()
+	for range 2 {
+		if err := <-flush; err == nil {
+			t.Error("expected export to encounter the simulated Collector outage")
+		}
+	}
 
 	api.Close()
 	checkHealth("unavailable")
@@ -353,9 +373,71 @@ func TestControlStreamReopenSendsLatestHealth(t *testing.T) {
 		t.Fatalf("expected immediate latest health on reopened control stream, got %+v", report)
 	}
 
-	_ = tunnel.Close()
-	if err := <-done; err != nil {
+	if _, err := io.WriteString(second, "{\"type\":\"close_notice\",\"reason\":\"credential_revoked\",\"retryable\":false}\n"); err != nil {
 		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		var notice *TunnelClose
+		if !errors.As(err, &notice) || notice.Reason != "credential_revoked" || notice.Retryable {
+			t.Fatalf("unexpected control close result: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("control close notice did not stop the tunnel")
+	}
+}
+
+func TestResourceConfiguration(t *testing.T) {
+	api := Resource{ID: strings.Repeat("a", 128), URL: "http://127.0.0.1:65535"}
+	for _, invalid := range []Resource{
+		{ID: strings.Repeat("a", 129), URL: api.URL},
+		{ID: "with space", URL: api.URL},
+		{ID: "api", URL: "http://127.0.0.1:0"},
+		{ID: "api", URL: "https://127.0.0.1:65536"},
+		{ID: "api", URL: "http://127.0.0.1/?keep=true"},
+		{ID: "api", URL: api.URL, HealthPath: "//elsewhere/ready"},
+	} {
+		if _, err := New([]Resource{invalid}, otel.GetTracerProvider(), otel.GetMeterProvider()); err == nil {
+			t.Errorf("accepted invalid resource configuration: %+v", invalid)
+		}
+	}
+	if _, err := New([]Resource{api, api}, otel.GetTracerProvider(), otel.GetMeterProvider()); err == nil {
+		t.Error("accepted a duplicate resource ID")
+	}
+	if _, err := New([]Resource{api, {ID: "default-port", URL: "https://[::1]", HealthPath: "/ready"}},
+		otel.GetTracerProvider(), otel.GetMeterProvider()); err != nil {
+		t.Fatalf("rejected valid resource configuration: %v", err)
+	}
+}
+
+func TestCanceledProbeDoesNotPublishHealth(t *testing.T) {
+	entered := make(chan struct{})
+	api := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-r.Context().Done()
+	}))
+	defer api.Close()
+	rt, err := New([]Resource{{ID: "api", URL: api.URL, HealthPath: "/ready"}},
+		otel.GetTracerProvider(), otel.GetMeterProvider())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	p := rt.startProbes(ctx)
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("probe did not start")
+	}
+	cancel()
+	select {
+	case <-p.done:
+		if p.latest.Type != "" {
+			t.Error("canceled probe published a health report")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("probe did not stop after cancellation")
 	}
 }
 
@@ -375,15 +457,16 @@ func TestNewRejectsOversizedHealthReport(t *testing.T) {
 	}
 	defer func() { _ = telemetry.Shutdown(ctx) }()
 
-	resources := make([]Resource, 220)
-	prefix := strings.Repeat("a", 250)
+	resources := make([]Resource, 400)
+	prefix := strings.Repeat("a", 122)
 	for i := range resources {
 		resources[i] = Resource{
 			ID:  fmt.Sprintf("%s-%05d", prefix, i),
 			URL: "http://127.0.0.1:8080",
 		}
 	}
-	if _, err := New(resources, telemetry.Traces, telemetry.Metrics); err == nil {
+	if _, err := New(resources, telemetry.Traces, telemetry.Metrics); err == nil ||
+		err.Error() != "registered resources exceed control report size limit" {
 		t.Fatal("expected New to reject resource configuration exceeding 64 KiB control report limit")
 	}
 }

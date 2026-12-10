@@ -1,10 +1,12 @@
 package agent
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -15,6 +17,7 @@ const (
 	probeInterval    = 5 * time.Second
 	snapshotInterval = 30 * time.Second
 	maxControlLine   = 64 << 10
+	maxProbeWorkers  = 32
 )
 
 type health struct {
@@ -29,6 +32,14 @@ type healthReport struct {
 	Resources  []health  `json:"resources"`
 	ObservedAt time.Time `json:"observed_at"`
 }
+
+// TunnelClose is a Gateway control notice for the authenticated session.
+type TunnelClose struct {
+	Reason    string
+	Retryable bool
+}
+
+func (e *TunnelClose) Error() string { return "Gateway closed the tunnel: " + e.Reason }
 
 type probes struct {
 	mu      sync.Mutex
@@ -65,16 +76,29 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 		defer ticker.Stop()
 		for {
 			report := healthReport{Type: "resource_health", Resources: make([]health, len(rt.resources))}
+			observed := make([]time.Time, len(rt.resources))
 			var pending sync.WaitGroup
-			for i, entry := range rt.resources {
+			workers := min(maxProbeWorkers, len(rt.resources))
+			for worker := 0; worker < workers; worker++ {
 				pending.Add(1)
-				go func(i int, entry resource) {
+				go func() {
 					defer pending.Done()
-					report.Resources[i] = rt.probe(ctx, entry)
-				}(i, entry)
+					for i := worker; i < len(rt.resources) && ctx.Err() == nil; i += workers {
+						report.Resources[i] = rt.probe(ctx, rt.resources[i])
+						observed[i] = time.Now().UTC()
+					}
+				}()
 			}
 			pending.Wait()
+			if ctx.Err() != nil {
+				return
+			}
 			report.ObservedAt = time.Now().UTC()
+			for _, at := range observed {
+				if at.Before(report.ObservedAt) {
+					report.ObservedAt = at
+				}
+			}
 			p.update(report)
 			select {
 			case <-ctx.Done():
@@ -87,15 +111,32 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 }
 
 func (rt *Runtime) probe(ctx context.Context, entry resource) health {
-	ctx, span := rt.tracer.Start(ctx, "agent.resource.probe")
-	defer span.End()
-	rt.count(ctx, "resource_probe")
-
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
 	start := time.Now()
-	conn, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "tcp", entry.address)
+	var err error
+	if entry.healthURL != "" {
+		req, requestErr := http.NewRequestWithContext(ctx, http.MethodGet, entry.healthURL, nil)
+		if requestErr != nil {
+			return health{ID: entry.id, Status: "unavailable", Reason: "connection_failed"}
+		}
+		var response *http.Response
+		response, err = rt.healthClient.Do(req)
+		if err == nil {
+			_ = response.Body.Close()
+			if response.StatusCode < 200 || response.StatusCode >= 300 {
+				return health{ID: entry.id, Status: "unavailable", Reason: "http_status"}
+			}
+		}
+	} else {
+		var conn net.Conn
+		conn, err = (&net.Dialer{}).DialContext(ctx, "tcp", entry.address)
+		if err == nil {
+			_ = conn.Close()
+		}
+	}
 	switch {
 	case err == nil:
-		_ = conn.Close()
 		latency := time.Since(start).Milliseconds()
 		return health{ID: entry.id, Status: "ready", Latency: &latency}
 	case errors.Is(err, syscall.ECONNREFUSED):
@@ -123,18 +164,33 @@ func (p *probes) update(report healthReport) {
 	}
 }
 
-func (p *probes) report(ctx context.Context, conn net.Conn) {
+func (p *probes) report(ctx context.Context, conn net.Conn, closeTunnel context.CancelCauseFunc) {
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {
 		defer cancel()
-		var buf [1]byte
-		_, _ = conn.Read(buf[:])
+		scanner := bufio.NewScanner(conn)
+		scanner.Buffer(make([]byte, 4096), maxControlLine)
+		for scanner.Scan() {
+			var notice struct {
+				Type      string `json:"type"`
+				Reason    string `json:"reason"`
+				Retryable *bool  `json:"retryable"`
+			}
+			if json.Unmarshal(scanner.Bytes(), &notice) != nil || notice.Type != "close_notice" || notice.Retryable == nil {
+				continue
+			}
+			switch notice.Reason {
+			case "credential_revoked", "credential_expired", "session_replaced", "gateway_going_away":
+				closeTunnel(&TunnelClose{Reason: notice.Reason, Retryable: *notice.Retryable})
+				return
+			}
+		}
 	}()
 
 	ticker := time.NewTicker(snapshotInterval)
 	defer ticker.Stop()
-	for {
+	for streamCtx.Err() == nil {
 		p.mu.Lock()
 		report, changed := p.latest, p.changed
 		p.mu.Unlock()
@@ -144,6 +200,9 @@ func (p *probes) report(ctx context.Context, conn net.Conn) {
 				return
 			}
 			if err := conn.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+				return
+			}
+			if streamCtx.Err() != nil {
 				return
 			}
 			if _, err := conn.Write(append(line, '\n')); err != nil {
@@ -171,7 +230,8 @@ type acceptedStream struct {
 type streamListener struct {
 	net.Listener
 	ctx           context.Context
-	report        func(context.Context, net.Conn)
+	report        func(context.Context, net.Conn, context.CancelCauseFunc)
+	closeTunnel   context.CancelCauseFunc
 	accepted      chan acceptedStream
 	acceptDone    chan struct{}
 	controls      sync.WaitGroup
@@ -233,7 +293,7 @@ func (l *streamListener) classify(conn net.Conn) {
 		go func() {
 			defer l.controls.Done()
 			defer stop()
-			l.report(l.ctx, conn)
+			l.report(l.ctx, conn, l.closeTunnel)
 			l.controlActive.Store(false)
 			_ = conn.Close()
 		}()
