@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -15,6 +16,9 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	otelresource "go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	metricpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	tracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 // Telemetry owns the background exporters for one device credential.
@@ -98,10 +102,53 @@ func (t telemetryTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		return nil, errors.New("OTLP Gateway transport failed")
 	}
 	// The SDK can log response bodies, including OTLP partial-success messages.
-	// Keep the response status while discarding untrusted diagnostic content.
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	// Preserve partial-success rejection counts on 2xx responses while discarding
+	// untrusted diagnostic text.
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
-	resp.Body = http.NoBody
+	sanitized := sanitizeOTLPResponse(req.URL.Path, resp.StatusCode, body)
+	if len(sanitized) > 0 {
+		resp.Body = io.NopCloser(bytes.NewReader(sanitized))
+		resp.ContentLength = int64(len(sanitized))
+	} else {
+		resp.Body = http.NoBody
+		resp.ContentLength = 0
+	}
 	resp.Status = http.StatusText(resp.StatusCode)
 	return resp, nil
+}
+
+func sanitizeOTLPResponse(path string, statusCode int, body []byte) []byte {
+	if statusCode < 200 || statusCode >= 300 || len(body) == 0 {
+		return nil
+	}
+	switch path {
+	case "/otlp/v1/traces":
+		var msg tracepb.ExportTraceServiceResponse
+		if err := proto.Unmarshal(body, &msg); err != nil {
+			return nil
+		}
+		if rejected := msg.GetPartialSuccess().GetRejectedSpans(); rejected > 0 {
+			out, err := proto.Marshal(&tracepb.ExportTraceServiceResponse{
+				PartialSuccess: &tracepb.ExportTracePartialSuccess{RejectedSpans: rejected},
+			})
+			if err == nil {
+				return out
+			}
+		}
+	case "/otlp/v1/metrics":
+		var msg metricpb.ExportMetricsServiceResponse
+		if err := proto.Unmarshal(body, &msg); err != nil {
+			return nil
+		}
+		if rejected := msg.GetPartialSuccess().GetRejectedDataPoints(); rejected > 0 {
+			out, err := proto.Marshal(&metricpb.ExportMetricsServiceResponse{
+				PartialSuccess: &metricpb.ExportMetricsPartialSuccess{RejectedDataPoints: rejected},
+			})
+			if err == nil {
+				return out
+			}
+		}
+	}
+	return nil
 }

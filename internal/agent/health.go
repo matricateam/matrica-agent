@@ -37,6 +37,26 @@ type probes struct {
 	done    chan struct{}
 }
 
+func validateReportCapacity(resources []resource) error {
+	worst := healthReport{
+		Type:       "resource_health",
+		Resources:  make([]health, len(resources)),
+		ObservedAt: time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC),
+	}
+	for i, entry := range resources {
+		worst.Resources[i] = health{
+			ID:     entry.id,
+			Status: "unavailable",
+			Reason: "connection_refused",
+		}
+	}
+	line, err := json.Marshal(worst)
+	if err != nil || len(line)+1 > maxControlLine {
+		return errors.New("registered resources exceed control report size limit")
+	}
+	return nil
+}
+
 func (rt *Runtime) startProbes(ctx context.Context) *probes {
 	p := &probes{changed: make(chan struct{}), done: make(chan struct{})}
 	go func() {
@@ -104,6 +124,14 @@ func (p *probes) update(report healthReport) {
 }
 
 func (p *probes) report(ctx context.Context, conn net.Conn) {
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		defer cancel()
+		var buf [1]byte
+		_, _ = conn.Read(buf[:])
+	}()
+
 	ticker := time.NewTicker(snapshotInterval)
 	defer ticker.Stop()
 	for {
@@ -123,7 +151,7 @@ func (p *probes) report(ctx context.Context, conn net.Conn) {
 			}
 		}
 		select {
-		case <-ctx.Done():
+		case <-streamCtx.Done():
 			return
 		case <-changed:
 		case <-ticker.C:

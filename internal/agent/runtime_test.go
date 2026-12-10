@@ -11,9 +11,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel"
 	metricpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/protobuf/proto"
@@ -196,5 +198,216 @@ func TestTunnelHealthAndTelemetry(t *testing.T) {
 	}
 	if rt.Connected() {
 		t.Fatal("tunnel remained connected after cancellation")
+	}
+}
+
+func TestControlStreamReopenSendsLatestHealth(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	api := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer api.Close()
+
+	gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer gateway.Close()
+
+	telemetry, err := newTelemetry(ctx, gateway.URL, "test-device", "secret",
+		gateway.Client().Transport.(*http.Transport).Clone())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = telemetry.Shutdown(ctx) }()
+
+	rt, err := New([]Resource{{ID: "api", URL: api.URL}}, telemetry.Traces, telemetry.Metrics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunnel, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tunnel.Close()
+	done := make(chan error, 1)
+	go func() { done <- rt.Serve(ctx, tunnel) }()
+
+	openControl := func() net.Conn {
+		t.Helper()
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", tunnel.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write([]byte{'M', 'T', 1, 2}); err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+
+	readReport := func(conn net.Conn) healthReport {
+		t.Helper()
+		if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		line, err := bufio.NewReader(conn).ReadBytes('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		var report healthReport
+		if err := json.Unmarshal(line, &report); err != nil {
+			t.Fatal(err)
+		}
+		return report
+	}
+
+	first := openControl()
+	if r := readReport(first); len(r.Resources) != 1 || r.Resources[0].Status != "ready" {
+		t.Fatalf("unexpected initial report: %+v", r)
+	}
+	_ = first.Close()
+
+	// Wait briefly for the closed control stream to release controlActive, then reopen.
+	var second net.Conn
+	var report healthReport
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		second = openControl()
+		if err := second.SetReadDeadline(time.Now().Add(500 * time.Millisecond)); err == nil {
+			if line, err := bufio.NewReader(second).ReadBytes('\n'); err == nil {
+				if err := json.Unmarshal(line, &report); err == nil && len(report.Resources) == 1 {
+					break
+				}
+			}
+		}
+		_ = second.Close()
+		time.Sleep(25 * time.Millisecond)
+	}
+	defer func() {
+		if second != nil {
+			_ = second.Close()
+		}
+	}()
+	if len(report.Resources) != 1 || report.Resources[0].ID != "api" || report.Resources[0].Status != "ready" {
+		t.Fatalf("expected immediate latest health on reopened control stream, got %+v", report)
+	}
+
+	_ = tunnel.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNewRejectsOversizedHealthReport(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer gateway.Close()
+
+	telemetry, err := newTelemetry(ctx, gateway.URL, "test-device", "secret",
+		gateway.Client().Transport.(*http.Transport).Clone())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = telemetry.Shutdown(ctx) }()
+
+	resources := make([]Resource, 220)
+	prefix := strings.Repeat("a", 250)
+	for i := range resources {
+		resources[i] = Resource{
+			ID:  fmt.Sprintf("%s-%05d", prefix, i),
+			URL: "http://127.0.0.1:8080",
+		}
+	}
+	if _, err := New(resources, telemetry.Traces, telemetry.Metrics); err == nil {
+		t.Fatal("expected New to reject resource configuration exceeding 64 KiB control report limit")
+	}
+}
+
+func TestTelemetryPreservesPartialSuccessCountWithoutServerMessage(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	const untrustedMsg = "sensitive-server-diagnostic-text"
+	gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		switch r.URL.Path {
+		case "/otlp/v1/traces":
+			out, err := proto.Marshal(&tracepb.ExportTraceServiceResponse{
+				PartialSuccess: &tracepb.ExportTracePartialSuccess{
+					RejectedSpans: 2,
+					ErrorMessage:  untrustedMsg,
+				},
+			})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_, _ = w.Write(out)
+		case "/otlp/v1/metrics":
+			out, err := proto.Marshal(&metricpb.ExportMetricsServiceResponse{
+				PartialSuccess: &metricpb.ExportMetricsPartialSuccess{
+					RejectedDataPoints: 3,
+					ErrorMessage:       untrustedMsg,
+				},
+			})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_, _ = w.Write(out)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer gateway.Close()
+
+	var (
+		mu   sync.Mutex
+		errs []string
+	)
+	prevHandler := otel.GetErrorHandler()
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
+		mu.Lock()
+		errs = append(errs, err.Error())
+		mu.Unlock()
+	}))
+	t.Cleanup(func() { otel.SetErrorHandler(prevHandler) })
+
+	telemetry, err := newTelemetry(ctx, gateway.URL, "test-device", "secret",
+		gateway.Client().Transport.(*http.Transport).Clone())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = telemetry.Shutdown(ctx) }()
+
+	_, span := telemetry.Traces.Tracer("matrica.agent").Start(ctx, "test.span")
+	span.End()
+	counter, err := telemetry.Metrics.Meter("matrica.agent").Int64Counter("matrica.agent.operations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	counter.Add(ctx, 1)
+
+	if err := telemetry.Traces.ForceFlush(ctx); err != nil {
+		t.Fatalf("unexpected trace ForceFlush error: %v", err)
+	}
+	if err := telemetry.Metrics.ForceFlush(ctx); err != nil {
+		t.Fatalf("unexpected metric ForceFlush error: %v", err)
+	}
+
+	mu.Lock()
+	joined := strings.Join(errs, "\n")
+	mu.Unlock()
+	if strings.Contains(joined, untrustedMsg) {
+		t.Fatalf("untrusted server error message leaked into OTel errors: %s", joined)
+	}
+	if !strings.Contains(joined, "2 spans rejected") {
+		t.Fatalf("expected rejected span count in OTel errors, got: %s", joined)
+	}
+	if !strings.Contains(joined, "3 metric data points rejected") {
+		t.Fatalf("expected rejected metric data point count in OTel errors, got: %s", joined)
 	}
 }

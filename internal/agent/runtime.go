@@ -89,6 +89,9 @@ func New(resources []Resource, traces trace.TracerProvider, metrics metric.Meter
 		rt.byID[entry.ID] = proxy
 		rt.resources = append(rt.resources, resource{entry.ID, net.JoinHostPort(target.Hostname(), port)})
 	}
+	if err := validateReportCapacity(rt.resources); err != nil {
+		return nil, err
+	}
 	return rt, nil
 }
 
