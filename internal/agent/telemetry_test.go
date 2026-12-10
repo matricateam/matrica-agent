@@ -1229,3 +1229,122 @@ func TestOTLPCredentialRejectionStopsBothSignals(t *testing.T) {
 		t.Fatalf("replacement credential accepted %d requests, want 2", accepted.Load())
 	}
 }
+
+func TestTelemetry403DropsOnlyBatchAndKeepsTunnelAndNextBatchWorking(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var (
+		traceCalls atomic.Int32
+		metricOK   atomic.Int32
+		traceOK    atomic.Int32
+	)
+	gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/otlp/v1/traces":
+			if traceCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			traceOK.Add(1)
+			w.Header().Set("Content-Type", "application/x-protobuf")
+			w.WriteHeader(http.StatusOK)
+		case "/otlp/v1/metrics":
+			metricOK.Add(1)
+			w.Header().Set("Content-Type", "application/x-protobuf")
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer gateway.Close()
+
+	credSession := session.NewCredential(time.Now().Add(time.Hour))
+	opts := defaultTelemetryOptions()
+	opts.transport = gateway.Client().Transport.(*http.Transport).Clone()
+	tel, err := newTelemetry(ctx, gateway.URL, DeviceCredential{
+		ID:      "cred-403-batch",
+		Secret:  "dc_secret_403",
+		Session: &credSession,
+	}, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tel.Shutdown(ctx) }()
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer api.Close()
+
+	rt, err := New([]Resource{{ID: "api", URL: api.URL}}, tel.Traces, tel.Metrics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunnel, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tunnel.Close()
+	done := make(chan error, 1)
+	go func() { done <- rt.Serve(ctx, tunnel) }()
+
+	sendHTTP := func() {
+		t.Helper()
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", tunnel.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		deadline, _ := ctx.Deadline()
+		_ = conn.SetDeadline(deadline)
+		if _, err := io.WriteString(conn, "MT\x01\x01GET /qa HTTP/1.1\r\nHost: gateway\r\nX-Matrica-Resource-Id: api\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("HTTP status = %d, want 202", resp.StatusCode)
+		}
+	}
+
+	ended := watchSpanEnds(tel.Traces, 4)
+	sendHTTP()
+	waitForSpans(t, ctx, ended, 1)
+	if err := tel.Traces.ForceFlush(ctx); err == nil {
+		t.Fatal("expected ForceFlush error for the single 403-rejected trace batch")
+	}
+	if got := traceCalls.Load(); got != 1 {
+		t.Fatalf("403-rejected trace batch must not be retried, got %d calls", got)
+	}
+	if !credSession.CanAttempt(time.Now()) {
+		t.Fatal("OTLP 403 must not reject the shared session credential")
+	}
+	if !tel.Active() {
+		t.Fatal("OTLP 403 must leave Telemetry active")
+	}
+	if !rt.Connected() {
+		t.Fatal("OTLP 403 must keep the tunnel connected")
+	}
+
+	// Tunnel HTTP and subsequent valid OTLP batches continue working.
+	sendHTTP()
+	waitForSpans(t, ctx, ended, 1)
+	if err := tel.Traces.ForceFlush(ctx); err != nil {
+		t.Fatalf("subsequent valid trace batch failed: %v", err)
+	}
+	if err := tel.Metrics.ForceFlush(ctx); err != nil {
+		t.Fatalf("subsequent valid metric batch failed: %v", err)
+	}
+	if traceOK.Load() != 1 || metricOK.Load() < 1 {
+		t.Fatalf("expected subsequent valid OTLP exports to succeed, got traceOK=%d metricOK=%d", traceOK.Load(), metricOK.Load())
+	}
+
+	_ = tunnel.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

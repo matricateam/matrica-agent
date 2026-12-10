@@ -237,11 +237,6 @@ func TestRunForbiddenStopsReconnectAndTelemetryWithoutSuggestingRecover(t *testi
 			body:    `{"code":"node_disabled","retryable":false}`,
 			wantSub: "غیرفعال",
 		},
-		{
-			name:    "otlp_403_stops_active_tunnel_and_otlp",
-			mode:    "otlp_403",
-			wantSub: "فضای کاری",
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -294,11 +289,7 @@ func TestRunForbiddenStopsReconnectAndTelemetryWithoutSuggestingRecover(t *testi
 						tunnelAttempts++
 						attempt = tunnelAttempts
 					})
-					if (tc.mode == "reconnect_after_active" && attempt == 1) || tc.mode == "otlp_403" {
-						if tc.mode == "otlp_403" && attempt > 1 {
-							w.WriteHeader(http.StatusForbidden)
-							return
-						}
+					if tc.mode == "reconnect_after_active" && attempt == 1 {
 						w.Header().Set("X-Matrica-Session-Expires-At", record.ExpiresAt.UTC().Format(time.RFC3339))
 						socket, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"matrica-tunnel.v1"}})
 						if err != nil {
@@ -327,18 +318,6 @@ func TestRunForbiddenStopsReconnectAndTelemetryWithoutSuggestingRecover(t *testi
 					w.WriteHeader(http.StatusForbidden)
 					_, _ = io.WriteString(w, tc.body)
 				case "/otlp/v1/traces", "/otlp/v1/metrics":
-					if tc.mode == "otlp_403" {
-						var already int32
-						withState(func() {
-							already = saw403
-							if already == 1 {
-								otlpHitsAfter403++
-							}
-							saw403 = 1
-						})
-						w.WriteHeader(http.StatusForbidden)
-						return
-					}
 					withState(func() {
 						if saw403 == 1 {
 							otlpHitsAfter403++
@@ -375,7 +354,7 @@ func TestRunForbiddenStopsReconnectAndTelemetryWithoutSuggestingRecover(t *testi
 				}
 			}()
 
-			if tc.mode == "reconnect_after_active" || tc.mode == "otlp_403" {
+			if tc.mode == "reconnect_after_active" {
 				var active activeTunnel
 				select {
 				case active = <-connected:
@@ -399,10 +378,8 @@ func TestRunForbiddenStopsReconnectAndTelemetryWithoutSuggestingRecover(t *testi
 				}
 				_ = resp.Body.Close()
 
-				if tc.mode == "reconnect_after_active" {
-					// Trigger transient reconnect; next handshake returns 403.
-					_ = active.socket.Close(websocket.StatusGoingAway, "gateway_going_away")
-				}
+				// Trigger transient reconnect; next handshake returns 403.
+				_ = active.socket.Close(websocket.StatusGoingAway, "gateway_going_away")
 			}
 
 			err = cmd.Wait()

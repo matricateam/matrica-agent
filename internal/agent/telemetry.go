@@ -395,14 +395,6 @@ func (t *telemetryTransport) RoundTrip(req *http.Request) (*http.Response, error
 			t.stop(errCredentialRejected)
 			return nil, errCredentialRejected
 
-		case resp.StatusCode == http.StatusForbidden:
-			drainAndClose(resp.Body, maxOTLPResponseBytes)
-			attemptCancel()
-			t.cred.Session.Reject()
-			t.revoked.Store(true)
-			t.stop(ErrNodeAccessDenied)
-			return nil, ErrNodeAccessDenied
-
 		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable:
 			retryAfterHdr := resp.Header.Get("Retry-After")
 			drainAndClose(resp.Body, maxOTLPResponseBytes)
