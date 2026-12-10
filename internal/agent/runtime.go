@@ -397,8 +397,8 @@ func (rt *Runtime) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		case outcome.statusCode > 0:
 			span.SetStatus(codes.Ok, "")
 		}
-		span.End()
 		sink.requests.Add(ctx, 1, metric.WithAttributes(attrs...))
+		span.End()
 	}()
 
 	if isUpgradeRequest(r) {

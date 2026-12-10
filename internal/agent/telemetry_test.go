@@ -309,6 +309,7 @@ func TestMAT012ContractFilterPassesAgentTelemetry(t *testing.T) {
 		}
 	}
 
+	spanEnded := watchSpanEnds(tel.Traces, 4)
 	const (
 		tr1, p1 = "11111111111111111111111111111111", "1111111111111111"
 		tr2, p2 = "22222222222222222222222222222222", "2222222222222222"
@@ -317,6 +318,7 @@ func TestMAT012ContractFilterPassesAgentTelemetry(t *testing.T) {
 	sendQA(http.MethodPost, "api_ok", "/orders", tr1, p1, http.StatusAccepted)
 	sendQA(http.MethodGet, "api_ok", "/fail", tr2, p2, http.StatusInternalServerError)
 	sendQA(http.MethodDelete, "api_down", "/items", tr3, p3, http.StatusBadGateway)
+	waitForSpans(t, ctx, spanEnded, 3)
 
 	if err := tel.Traces.ForceFlush(ctx); err != nil {
 		t.Fatalf("Traces.ForceFlush failed: %v", err)
@@ -687,7 +689,9 @@ func TestTelemetryCredentialRevocationAndRecoverySwap(t *testing.T) {
 		_ = resp.Body.Close()
 	}
 
+	spanEnded1 := watchSpanEnds(tel1.Traces, 4)
 	sendHTTP()
+	waitForSpans(t, ctx, spanEnded1, 1)
 	if err := tel1.Traces.ForceFlush(ctx); err == nil {
 		t.Fatal("expected 401 trace flush error on revoked cred-1")
 	}
@@ -733,7 +737,9 @@ func TestTelemetryCredentialRevocationAndRecoverySwap(t *testing.T) {
 	if err := rt.SetTelemetry(tel2.Traces, tel2.Metrics); err != nil {
 		t.Fatal(err)
 	}
+	spanEnded2 := watchSpanEnds(tel2.Traces, 4)
 	sendHTTP()
+	waitForSpans(t, ctx, spanEnded2, 1)
 	if err := tel2.Traces.ForceFlush(ctx); err != nil {
 		t.Fatalf("recovered trace ForceFlush failed: %v", err)
 	}

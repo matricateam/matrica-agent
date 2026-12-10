@@ -161,7 +161,10 @@ func (rt *Runtime) connect(ctx context.Context, endpoint string, client *http.Cl
 		case http.StatusUnauthorized:
 			credSession.Reject()
 			return 0, errCredentialRejected
-		case http.StatusForbidden, http.StatusUpgradeRequired:
+		case http.StatusForbidden:
+			credSession.Reject()
+			return 0, errors.New("Gateway denied the tunnel")
+		case http.StatusUpgradeRequired:
 			return 0, errors.New("Gateway denied the tunnel")
 		case http.StatusTooManyRequests, http.StatusServiceUnavailable:
 			retryAfter, ok := parseRetryAfter(response.Header.Get("Retry-After"), time.Now())

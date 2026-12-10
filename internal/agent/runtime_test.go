@@ -206,8 +206,10 @@ func TestTunnelHealthAndTelemetry(t *testing.T) {
 		}
 	}
 
+	spanEnded := watchSpanEnds(telemetry.Traces, 4)
 	checkHealth("ready")
 	request(http.StatusAccepted, "")
+	waitForSpans(t, ctx, spanEnded, 1)
 	if err := telemetry.Traces.ForceFlush(ctx); err == nil {
 		t.Error("expected trace export to encounter the simulated Collector outage")
 	}
@@ -729,6 +731,37 @@ func (p *spanNotifyProcessor) OnEnd(s sdktrace.ReadOnlySpan) {
 	select {
 	case p.ended <- struct{}{}:
 	default:
+	}
+}
+
+type spanEndObserver struct {
+	ended chan struct{}
+}
+
+func (spanEndObserver) OnStart(context.Context, sdktrace.ReadWriteSpan) {}
+func (o spanEndObserver) OnEnd(sdktrace.ReadOnlySpan) {
+	select {
+	case o.ended <- struct{}{}:
+	default:
+	}
+}
+func (spanEndObserver) Shutdown(context.Context) error   { return nil }
+func (spanEndObserver) ForceFlush(context.Context) error { return nil }
+
+func watchSpanEnds(tp *sdktrace.TracerProvider, capacity int) <-chan struct{} {
+	ch := make(chan struct{}, capacity)
+	tp.RegisterSpanProcessor(spanEndObserver{ended: ch})
+	return ch
+}
+
+func waitForSpans(t *testing.T, ctx context.Context, ended <-chan struct{}, count int) {
+	t.Helper()
+	for i := 0; i < count; i++ {
+		select {
+		case <-ended:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for span %d/%d to end", i+1, count)
+		}
 	}
 }
 
