@@ -103,11 +103,9 @@ func (e *APIError) Error() string {
 
 // Definitive reports whether repeating the same request cannot succeed.
 func (e *APIError) Definitive() bool {
-	switch e.Status {
-	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
-		return false
-	}
-	return e.Status >= 400 && e.Status < 500
+	// 3xx is included: redirects are never followed, so repeating the
+	// request reaches the same answer.
+	return e.Status < 500 && e.Status != http.StatusTooManyRequests
 }
 
 // Client calls the Agent-facing operations of the Control Plane.
@@ -135,10 +133,15 @@ func New(baseURL string, httpClient *http.Client) (*Client, error) {
 	default:
 		return nil, errors.New("control plane URL must use https")
 	}
-	if httpClient == nil {
-		httpClient = &http.Client{}
+	// Requests carry tokens, proofs and secrets. A redirect would resend
+	// them to a target that was never checked, possibly over plain HTTP,
+	// so redirects are returned as errors instead of followed.
+	c := http.Client{}
+	if httpClient != nil {
+		c = *httpClient
 	}
-	return &Client{base: u, http: httpClient}, nil
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &Client{base: u, http: &c}, nil
 }
 
 func isLoopback(host string) bool {

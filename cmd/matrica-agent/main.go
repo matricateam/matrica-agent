@@ -30,6 +30,8 @@ const usage = `استفاده:
   matrica-agent status [--config-dir DIR]
 
 بدون --approval، توکن ثبت از ورودی استاندارد خوانده می‌شود.
+--node فقط وقتی لازم است که اعتباری روی این دستگاه ذخیره نشده باشد؛
+در غیر این صورت Node ذخیره‌شده مرجع است و باید با --node یکی باشد.
 نشانی Control Plane را می‌توانید با MATRICA_CONTROL_URL هم بدهید.
 `
 
@@ -50,7 +52,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	controlURL := fs.String("control", os.Getenv("MATRICA_CONTROL_URL"), "نشانی Control Plane")
 	configDir := fs.String("config-dir", "", "پوشهٔ نگه‌داری اعتبار")
 	approval := fs.String("approval", "", "ثبت با تأیید پلتفرم: headless یا manual")
-	node := fs.String("node", "", "شناسهٔ Node برای بازیابی")
+	node := fs.String("node", "", "شناسهٔ Node برای بازیابی وقتی اعتباری ذخیره نشده است")
 	hostname := fs.String("hostname", "", "نام نمایشی دستگاه؛ پیش‌فرض hostname سیستم")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -90,7 +92,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	var rec credstore.Record
 	switch {
 	case cmd == "recover":
-		token, err := prompt(in, stderr, "توکن بازیابی را از داشبورد وارد کنید: ")
+		token, err := prompt(ctx, stdin, in, stderr, "توکن بازیابی را از داشبورد وارد کنید: ")
 		if err != nil {
 			return fail(stderr, err)
 		}
@@ -106,14 +108,14 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 				fmt.Fprintln(stdout, "منتظر تأیید هستیم…")
 			}
 		}
-		completion := func(context.Context) (string, error) {
-			return prompt(in, stderr, "پس از تأیید، توکن تکمیل را از داشبورد وارد کنید: ")
+		completion := func(ctx context.Context) (string, error) {
+			return prompt(ctx, stdin, in, stderr, "پس از تأیید، توکن تکمیل را از داشبورد وارد کنید: ")
 		}
 		if rec, err = svc.Approval(ctx, *approval, show, completion); err != nil {
 			return fail(stderr, err)
 		}
 	default:
-		token, err := prompt(in, stderr, "توکن ثبت را از داشبورد وارد کنید: ")
+		token, err := prompt(ctx, stdin, in, stderr, "توکن ثبت را از داشبورد وارد کنید: ")
 		if err != nil {
 			return fail(stderr, err)
 		}
@@ -142,13 +144,37 @@ func status(store *credstore.Store, stdout, stderr io.Writer, now time.Time) int
 	return 1
 }
 
-func prompt(in *bufio.Reader, stderr io.Writer, label string) (string, error) {
+// prompt reads one secret line. On a terminal, echo is turned off so the
+// value is not shown while typed or pasted; a pipe is read as is. The read
+// stops when ctx is done, so Ctrl-C works and the terminal is restored.
+func prompt(ctx context.Context, stdin io.Reader, in *bufio.Reader, stderr io.Writer, label string) (string, error) {
 	fmt.Fprint(stderr, label)
-	line, err := in.ReadString('\n')
-	if err != nil && !(errors.Is(err, io.EOF) && line != "") {
-		return "", errors.New("توکنی وارد نشد")
+	if f, ok := stdin.(*os.File); ok {
+		if restore, ok := disableEcho(f); ok {
+			defer func() {
+				restore()
+				fmt.Fprintln(stderr)
+			}()
+		}
 	}
-	return strings.TrimSpace(line), nil
+	type answer struct {
+		line string
+		err  error
+	}
+	got := make(chan answer, 1)
+	go func() {
+		line, err := in.ReadString('\n')
+		got <- answer{line, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case a := <-got:
+		if a.err != nil && !(errors.Is(a.err, io.EOF) && a.line != "") {
+			return "", errors.New("توکنی وارد نشد")
+		}
+		return strings.TrimSpace(a.line), nil
+	}
 }
 
 // fail prints an operator message. It never prints token or credential
@@ -166,8 +192,10 @@ func explain(err error) string {
 		return "این دستگاه قبلاً ثبت شده است. برای اعتبار تازهٔ همان Node از matrica-agent recover استفاده کنید."
 	case errors.Is(err, enroll.ErrEnrollmentEnded):
 		return "درخواست ثبت پیش از دریافت اعتبار منقضی یا مصرف شد. دوباره ثبت را شروع کنید."
+	case errors.Is(err, credstore.ErrBusy):
+		return "ثبت یا بازیابی دیگری برای همین پوشه در حال اجراست. پس از پایان آن دوباره تلاش کنید."
 	case errors.Is(err, credstore.ErrNodeMismatch):
-		return "توکن بازیابی برای Node دیگری صادر شده است. اعتبار فعلی تغییری نکرد."
+		return "Node درخواست‌شده با Node ثبت‌شده روی این دستگاه یکی نیست. اعتبار فعلی تغییری نکرد."
 	case errors.Is(err, credstore.ErrNotFound):
 		return "Node قبلی روی این دستگاه پیدا نشد. شناسهٔ Node را با --node بدهید."
 	case errors.Is(err, context.DeadlineExceeded):
@@ -197,12 +225,14 @@ func explainCode(e *control.APIError) string {
 	case "enrollment_pending":
 		return "درخواست ثبت هنوز در داشبورد تأیید نشده است."
 	}
-	switch e.Status {
-	case 401:
+	switch {
+	case e.Status >= 300 && e.Status < 400:
+		return "Control Plane درخواست را به نشانی دیگری هدایت کرد. برای حفظ توکن، تغییرمسیر دنبال نمی‌شود. نشانی --control را بررسی کنید."
+	case e.Status == 401:
 		return "توکن پذیرفته نشد. توکن را بررسی کنید یا از داشبورد توکن تازه بگیرید."
-	case 400:
+	case e.Status == 400:
 		return "درخواست پذیرفته نشد. قالب توکن را بررسی کنید."
-	case 429, 503:
+	case e.Status == 429 || e.Status == 503:
 		return "Control Plane فعلاً پاسخ نمی‌دهد. کمی بعد دوباره تلاش کنید."
 	}
 	return e.Error()

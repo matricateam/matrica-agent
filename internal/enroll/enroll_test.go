@@ -21,6 +21,7 @@ type fakeAPI struct {
 	joinErr     error
 	recoverCred control.Credential
 	recoverErr  error
+	calls       int
 	streams     [][]control.StatusEvent // one entry per Watch call
 	streamErr   error
 	lastIDs     []string
@@ -29,6 +30,7 @@ type fakeAPI struct {
 }
 
 func (f *fakeAPI) Join(context.Context, string, control.Device) (control.Credential, error) {
+	f.calls++
 	if f.joinErr != nil {
 		return control.Credential{}, f.joinErr
 	}
@@ -36,6 +38,7 @@ func (f *fakeAPI) Join(context.Context, string, control.Device) (control.Credent
 }
 
 func (f *fakeAPI) Start(_ context.Context, mode string, _ control.Device) (control.Pending, error) {
+	f.calls++
 	return control.Pending{EnrollmentID: "enrollment_demo_" + mode, PairingCode: "ECRZ-VFDV", ClaimProof: "claim_test_" + mode, ExpiresAt: time.Now().Add(time.Minute)}, nil
 }
 
@@ -61,6 +64,7 @@ func (f *fakeAPI) Claim(_ context.Context, _, _, completion string) (control.Cre
 }
 
 func (f *fakeAPI) Recover(context.Context, string) (control.Credential, error) {
+	f.calls++
 	return f.recoverCred, f.recoverErr
 }
 
@@ -166,5 +170,94 @@ func TestRecoveryNeedsKnownNode(t *testing.T) {
 	svc := newService(t, &fakeAPI{})
 	if _, err := svc.Recover(context.Background(), "rec_x", ""); !errors.Is(err, credstore.ErrNotFound) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestRecoveryFlagCannotOverrideStoredNode(t *testing.T) {
+	old := credstore.Record{NodeID: "node_demo_11", CredentialID: "cred_demo_22", Secret: "dc_test_expired", IssuedAt: issued, ExpiresAt: issued}
+	api := &fakeAPI{recoverCred: cred("node_demo_07", "cred_demo_09", "dc_test_active")}
+	svc := newService(t, api)
+	if err := svc.Store.Save(old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Recover(context.Background(), "rec_x", "node_demo_07"); !errors.Is(err, credstore.ErrNodeMismatch) {
+		t.Fatalf("got %v", err)
+	}
+	if api.calls != 0 {
+		t.Fatal("the recovery token was spent before the node check")
+	}
+	if got, _ := svc.Store.Load(); got != old {
+		t.Fatal("stored credential changed")
+	}
+}
+
+func TestRecoveryWithoutStoredCredentialUsesFlag(t *testing.T) {
+	api := &fakeAPI{recoverCred: cred("node_demo_11", "cred_demo_23", "dc_test_recovered")}
+	svc := newService(t, api)
+	if _, err := svc.Recover(context.Background(), "rec_x", "node_demo_07"); !errors.Is(err, credstore.ErrNodeMismatch) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := svc.Store.Load(); !errors.Is(err, credstore.ErrNotFound) {
+		t.Fatal("mismatched recovery stored a credential")
+	}
+	if rec, err := svc.Recover(context.Background(), "rec_x", "node_demo_11"); err != nil || rec.NodeID != "node_demo_11" {
+		t.Fatalf("got %v %v", rec, err)
+	}
+}
+
+func TestConcurrentOperationsAreSerialized(t *testing.T) {
+	api := &fakeAPI{}
+	svc := newService(t, api)
+	unlock, err := (&credstore.Store{Dir: svc.Store.Dir}).Lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Join(context.Background(), "enr_test_valid"); !errors.Is(err, credstore.ErrBusy) {
+		t.Fatalf("join: %v", err)
+	}
+	if _, err := svc.Approval(context.Background(), ModeHeadless, nil, nil); !errors.Is(err, credstore.ErrBusy) {
+		t.Fatalf("approval: %v", err)
+	}
+	if _, err := svc.Recover(context.Background(), "rec_x", "node_demo_11"); !errors.Is(err, credstore.ErrBusy) {
+		t.Fatalf("recover: %v", err)
+	}
+	if api.calls != 0 {
+		t.Fatal("a busy store still reached the Control Plane")
+	}
+	unlock()
+	if _, err := svc.Join(context.Background(), "enr_test_valid"); err != nil {
+		t.Fatalf("after unlock: %v", err)
+	}
+}
+
+func TestParallelJoinsCreateOneNode(t *testing.T) {
+	dir := t.TempDir()
+	const n = 8
+	results := make(chan error, n)
+	apis := make([]*fakeAPI, n)
+	for i := range apis {
+		apis[i] = &fakeAPI{}
+		svc := &Service{API: apis[i], Store: &credstore.Store{Dir: dir}, Device: control.Device{Hostname: "h", OS: "linux"}}
+		go func() {
+			_, err := svc.Join(context.Background(), "enr_test_valid")
+			results <- err
+		}()
+	}
+	ok, calls := 0, 0
+	for i := 0; i < n; i++ {
+		err := <-results
+		switch {
+		case err == nil:
+			ok++
+		case errors.Is(err, credstore.ErrBusy), errors.Is(err, ErrAlreadyEnrolled):
+		default:
+			t.Fatalf("unexpected error %v", err)
+		}
+	}
+	for _, a := range apis {
+		calls += a.calls
+	}
+	if ok != 1 || calls != 1 {
+		t.Fatalf("%d joins succeeded and %d reached the Control Plane, want 1 and 1", ok, calls)
 	}
 }

@@ -109,3 +109,20 @@ func assertMode(t *testing.T, path string, want os.FileMode) {
 		t.Fatalf("%s: mode %o, want %o", path, got, want)
 	}
 }
+
+func TestLockIsExclusive(t *testing.T) {
+	dir := t.TempDir()
+	unlock, err := (&Store{Dir: dir}).Lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (&Store{Dir: dir}).Lock(); !errors.Is(err, ErrBusy) {
+		t.Fatalf("second lock: %v", err)
+	}
+	unlock()
+	again, err := (&Store{Dir: dir}).Lock()
+	if err != nil {
+		t.Fatalf("lock after release: %v", err)
+	}
+	again()
+}

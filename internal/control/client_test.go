@@ -179,3 +179,47 @@ func TestWatchReadsFramesAndResumes(t *testing.T) {
 		t.Fatalf("wrong proof: %v", err)
 	}
 }
+
+func TestRedirectsAreNotFollowed(t *testing.T) {
+	var hits int32
+	var mu sync.Mutex
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+		io.WriteString(w, credentialJSON("node_demo_07"))
+	}))
+	defer other.Close()
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect, http.StatusFound} {
+		c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, other.URL+r.URL.Path, status)
+		})
+		calls := []func() error{
+			func() error {
+				_, err := c.Join(context.Background(), "enr_test_valid", Device{Hostname: "h", OS: "linux"})
+				return err
+			},
+			func() error {
+				_, err := c.Claim(context.Background(), "e", "claim_test_manual", "cmp_test_manual")
+				return err
+			},
+			func() error { _, err := c.Recover(context.Background(), "rec_test_recover"); return err },
+			func() error { _, err := c.Status(context.Background(), "e", "claim_test_manual"); return err },
+			func() error {
+				return c.Watch(context.Background(), "e", "claim_test_manual", "", func(StatusEvent) bool { return false })
+			},
+		}
+		for i, call := range calls {
+			var apiErr *APIError
+			if err := call(); !errors.As(err, &apiErr) || apiErr.Status != status {
+				t.Fatalf("%d/%d: got %v", status, i, err)
+			}
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if hits != 0 {
+		t.Fatalf("redirect target received %d requests", hits)
+	}
+}

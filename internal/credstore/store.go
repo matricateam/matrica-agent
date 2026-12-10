@@ -18,7 +18,13 @@ import (
 	"github.com/matricateam/matrica-agent/internal/session"
 )
 
-const fileName = "credential.json"
+const (
+	fileName = "credential.json"
+	lockName = ".lock"
+)
+
+// ErrBusy means another enrollment or recovery holds the store.
+var ErrBusy = errors.New("another enrollment or recovery is running for this credential store")
 
 // ErrNotFound means no credential has been stored yet.
 var ErrNotFound = errors.New("no stored credential")
@@ -95,11 +101,7 @@ func (s *Store) Save(r Record) error {
 	if r.NodeID == "" || r.CredentialID == "" || r.Secret == "" || r.ExpiresAt.IsZero() {
 		return errors.New("refusing to store an incomplete credential")
 	}
-	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
-		return err
-	}
-	// MkdirAll does not tighten an existing directory.
-	if err := os.Chmod(s.Dir, 0o700); err != nil {
+	if err := s.ensureDir(); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(r, "", "  ")
@@ -146,6 +148,14 @@ func (s *Store) Save(r Record) error {
 		dir.Close()
 	}
 	return nil
+}
+
+func (s *Store) ensureDir() error {
+	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
+		return err
+	}
+	// MkdirAll does not tighten an existing directory.
+	return os.Chmod(s.Dir, 0o700)
 }
 
 // SaveRecovered stores r only if it belongs to expectedNode.

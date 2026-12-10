@@ -18,7 +18,7 @@ export MATRICA_CONTROL_URL=https://control.example.test
 ./matrica-agent status
 ```
 
-توکن‌ها فقط از ورودی استاندارد خوانده می‌شوند تا در فهرست پردازه‌ها و تاریخچهٔ Shell نمانند. اعتبار Node در `$XDG_CONFIG_HOME/matrica-agent/credential.json` (یا `~/.config/matrica-agent`) با دسترسی `0600` در پوشهٔ `0700` ذخیره می‌شود. نشانی Control Plane باید HTTPS باشد؛ فقط نشانی loopback برای Mock محلی با HTTP پذیرفته می‌شود.
+توکن‌ها فقط از ورودی استاندارد خوانده می‌شوند تا در فهرست پردازه‌ها و تاریخچهٔ Shell نمانند. در ترمینال، ورودی بدون نمایش (echo) خوانده می‌شود. در بازیابی، Node ذخیره‌شده مرجع است و `--node` فقط وقتی لازم است که اعتباری ذخیره نشده باشد. هر پوشهٔ تنظیمات در هر لحظه فقط یک ثبت یا بازیابی را می‌پذیرد. Agent تغییرمسیر HTTP را دنبال نمی‌کند تا توکن به مقصد دیگری نرود. اعتبار Node در `$XDG_CONFIG_HOME/matrica-agent/credential.json` (یا `~/.config/matrica-agent`) با دسترسی `0600` در پوشهٔ `0700` ذخیره می‌شود. نشانی Control Plane باید HTTPS باشد؛ فقط نشانی loopback برای Mock محلی با HTTP پذیرفته می‌شود.
 
 ### آزمون با Mock قرارداد
 

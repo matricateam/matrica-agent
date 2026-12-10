@@ -51,6 +51,11 @@ type Service struct {
 
 // Join enrolls with a one-time enrollment token.
 func (s *Service) Join(ctx context.Context, enrollmentToken string) (credstore.Record, error) {
+	unlock, err := s.Store.Lock()
+	if err != nil {
+		return credstore.Record{}, err
+	}
+	defer unlock()
 	if err := s.ensureNotEnrolled(); err != nil {
 		return credstore.Record{}, err
 	}
@@ -71,6 +76,11 @@ func (s *Service) Approval(ctx context.Context, mode string, show func(control.P
 	if mode == ModeManual && completion == nil {
 		return credstore.Record{}, errors.New("manual approval needs a completion token reader")
 	}
+	unlock, err := s.Store.Lock()
+	if err != nil {
+		return credstore.Record{}, err
+	}
+	defer unlock()
 	if err := s.ensureNotEnrolled(); err != nil {
 		return credstore.Record{}, err
 	}
@@ -156,16 +166,30 @@ func (s *Service) waitApproved(ctx context.Context, p control.Pending) error {
 	}
 }
 
-// Recover exchanges a recovery token for a fresh credential of
-// expectedNode. When expectedNode is empty the node of the stored
-// credential is used.
+// Recover exchanges a recovery token for a fresh credential of the same
+// node. When a credential is stored, its node is the reference and
+// expectedNode, if given, must match it; the check runs before the token is
+// spent. expectedNode is required only when nothing is stored yet, for
+// example after a Join answer was lost.
 func (s *Service) Recover(ctx context.Context, recoveryToken, expectedNode string) (credstore.Record, error) {
-	if expectedNode == "" {
-		stored, err := s.Store.Load()
-		if err != nil {
-			return credstore.Record{}, fmt.Errorf("the node to recover is unknown: %w", err)
+	unlock, err := s.Store.Lock()
+	if err != nil {
+		return credstore.Record{}, err
+	}
+	defer unlock()
+	stored, err := s.Store.Load()
+	switch {
+	case err == nil:
+		if expectedNode != "" && expectedNode != stored.NodeID {
+			return credstore.Record{}, credstore.ErrNodeMismatch
 		}
 		expectedNode = stored.NodeID
+	case errors.Is(err, credstore.ErrNotFound):
+		if expectedNode == "" {
+			return credstore.Record{}, fmt.Errorf("the node to recover is unknown: %w", err)
+		}
+	default:
+		return credstore.Record{}, err
 	}
 	cred, err := s.API.Recover(ctx, recoveryToken)
 	if err != nil {
