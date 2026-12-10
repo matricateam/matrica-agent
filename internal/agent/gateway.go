@@ -7,18 +7,14 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/hashicorp/yamux"
+	"github.com/matricateam/matrica-agent/internal/session"
 )
-
-// DeviceCredential is one issuance for an enrolled device.
-type DeviceCredential struct {
-	ID        string
-	Secret    string
-	ExpiresAt time.Time
-}
 
 // Run connects to the configured Gateway and serves tunnels for a single
 // credential issuance. Recovery starts a new Run with the new credential.
@@ -31,31 +27,68 @@ func Run(ctx context.Context, gateway string, credential DeviceCredential, resou
 }
 
 func runWithGateway(ctx context.Context, gateway string, credential DeviceCredential, resources []Resource, transport *http.Transport) error {
+	return runWithGatewayConfig(ctx, gateway, credential, Config{Resources: resources}, transport)
+}
+
+func runWithGatewayConfig(ctx context.Context, gateway string, credential DeviceCredential, cfg Config, transport *http.Transport) error {
 	origin, err := gatewayOrigin(gateway)
 	if err != nil {
 		return err
 	}
-	expired := &TunnelClose{Reason: "credential_expired"}
-	ctx, stop := context.WithDeadlineCause(ctx, credential.ExpiresAt, expired)
-	defer stop()
-	if ctx.Err() != nil {
-		return context.Cause(ctx)
+	if !v1IDPattern.MatchString(credential.ID) || credential.Secret == "" ||
+		strings.TrimSpace(credential.Secret) != credential.Secret || strings.ContainsAny(credential.Secret, "\r\n") {
+		return errors.New("tunnel requires a valid device credential")
 	}
-	telemetry, err := newTelemetry(ctx, origin.String(), credential.ID, credential.Secret, transport.Clone())
+	if credential.Session == nil {
+		if credential.ExpiresAt.IsZero() {
+			return errors.New("device credential requires an expiration or session")
+		}
+		s := session.NewCredential(credential.ExpiresAt)
+		credential.Session = &s
+	} else if *credential.Session == (session.Credential{}) {
+		return errors.New("device credential requires a non-zero session")
+	}
+
+	expired := &TunnelClose{Reason: "credential_expired"}
+	var (
+		runCtx context.Context
+		stop   context.CancelFunc
+	)
+	if !credential.ExpiresAt.IsZero() {
+		runCtx, stop = context.WithDeadlineCause(ctx, credential.ExpiresAt, expired)
+	} else {
+		runCtx, stop = context.WithCancel(ctx)
+	}
+	defer stop()
+	if runCtx.Err() != nil {
+		return context.Cause(runCtx)
+	}
+	if !credential.Session.CanAttempt(time.Now()) {
+		return expired
+	}
+
+	opts := defaultTelemetryOptions()
+	opts.transport = transport.Clone()
+	tel, err := newTelemetry(runCtx, origin.String(), credential, opts)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		telemetry.stop(nil)
+		tel.stop(nil)
 		shutdown, cancel := context.WithTimeout(context.Background(), exportBudget)
 		defer cancel()
-		_ = telemetry.Shutdown(shutdown)
+		_ = tel.Shutdown(shutdown)
 	}()
-	rt, err := New(resources, telemetry.Traces, telemetry.Metrics)
+
+	cfg.Traces = tel.Traces
+	cfg.Metrics = tel.Metrics
+	cfg.Credential = credential.Session
+	rt, err := NewWithConfig(cfg)
 	if err != nil {
 		return err
 	}
 	defer transport.CloseIdleConnections()
+
 	client := &http.Client{Transport: transport, CheckRedirect: refuseRedirect}
 	headers := make(http.Header)
 	headers.Set("X-Matrica-Protocol-Version", "1")
@@ -63,32 +96,55 @@ func runWithGateway(ctx context.Context, gateway string, credential DeviceCreden
 	headers.Set("Authorization", "Bearer "+credential.Secret)
 	origin.Path = "/_matrica/agent/v1/tunnel"
 
-	ctx = telemetry.ctx
+	loopCtx := tel.ctx
 	delay := time.Second
-	for ctx.Err() == nil {
+	for loopCtx.Err() == nil && credential.Session.CanAttempt(time.Now()) {
 		start := time.Now()
-		retryAfter, err := rt.connect(ctx, origin.String(), client, headers)
+		retryAfter, err := rt.connect(loopCtx, origin.String(), client, headers, credential.Session)
 		if err != nil {
+			if errors.Is(err, errCredentialRejected) {
+				credential.Session.Reject()
+				tel.stop(errCredentialRejected)
+			} else {
+				var notice *TunnelClose
+				if errors.As(err, &notice) && !notice.Retryable && isDefinitiveCredentialReason(notice.Reason) {
+					credential.Session.Reject()
+					tel.stop(errCredentialRejected)
+				}
+			}
 			return err
+		}
+		if !credential.Session.CanAttempt(time.Now()) {
+			return expired
 		}
 		if time.Since(start) >= 30*time.Second {
 			delay = time.Second
 		}
 		jitter := time.Duration(rand.Int64N(int64(delay / 4)))
-		timer := time.NewTimer(max(retryAfter, min(delay+jitter, 30*time.Second)))
+		wait := max(retryAfter, min(delay+jitter, 30*time.Second))
+		timer := time.NewTimer(wait)
 		select {
-		case <-ctx.Done():
+		case <-loopCtx.Done():
 			timer.Stop()
 		case <-timer.C:
 		}
 		delay = min(2*delay, 30*time.Second)
 	}
-	return context.Cause(ctx)
+	if cause := context.Cause(loopCtx); cause != nil {
+		return cause
+	}
+	if !credential.Session.CanAttempt(time.Now()) {
+		return expired
+	}
+	return nil
 }
 
 const tunnelSubprotocol = "matrica-tunnel.v1"
 
-func (rt *Runtime) connect(ctx context.Context, endpoint string, client *http.Client, headers http.Header) (time.Duration, error) {
+func (rt *Runtime) connect(ctx context.Context, endpoint string, client *http.Client, headers http.Header, credSession *session.Credential) (time.Duration, error) {
+	if !credSession.CanAttempt(time.Now()) {
+		return 0, &TunnelClose{Reason: "credential_expired"}
+	}
 	handshake, cancel := context.WithTimeout(ctx, 5*time.Second)
 	socket, response, err := websocket.Dial(handshake, endpoint, &websocket.DialOptions{
 		HTTPClient: client, HTTPHeader: headers, Subprotocols: []string{tunnelSubprotocol},
@@ -103,12 +159,16 @@ func (rt *Runtime) connect(ctx context.Context, endpoint string, client *http.Cl
 		}
 		switch response.StatusCode {
 		case http.StatusUnauthorized:
+			credSession.Reject()
 			return 0, errCredentialRejected
-		case http.StatusForbidden:
+		case http.StatusForbidden, http.StatusUpgradeRequired:
 			return 0, errors.New("Gateway denied the tunnel")
 		case http.StatusTooManyRequests, http.StatusServiceUnavailable:
-			seconds, _ := retryAfterSeconds(response.Header.Get("Retry-After"), time.Now())
-			return time.Duration(seconds) * time.Second, nil
+			retryAfter, ok := parseRetryAfter(response.Header.Get("Retry-After"), time.Now())
+			if !ok {
+				return 0, nil
+			}
+			return retryAfter, nil
 		default:
 			return 0, errors.New("Gateway did not accept the tunnel protocol")
 		}
@@ -128,13 +188,19 @@ func (rt *Runtime) connect(ctx context.Context, endpoint string, client *http.Cl
 	conf.ConnectionWriteTimeout = 30 * time.Second
 	conf.StreamOpenTimeout = 5 * time.Second
 	conf.LogOutput = io.Discard
+
+	closeCode := &atomic.Int32{}
+	closeCode.Store(-1)
 	mux, err := yamux.Server(tunnelTransport{
-		ReadWriter: websocket.NetConn(sessionCtx, socket, websocket.MessageBinary), close: socket.CloseNow,
+		ReadWriter: websocket.NetConn(sessionCtx, socket, websocket.MessageBinary),
+		close:      socket.CloseNow,
+		closeCode:  closeCode,
 	}, conf)
 	if err != nil {
 		return 0, errors.New("could not initialize the tunnel multiplexer")
 	}
 	defer mux.Close()
+
 	err = rt.Serve(sessionCtx, mux)
 	var notice *TunnelClose
 	if errors.As(err, &notice) {
@@ -143,7 +209,11 @@ func (rt *Runtime) connect(ctx context.Context, endpoint string, client *http.Cl
 		}
 		return 0, nil
 	}
-	switch websocket.CloseStatus(err) {
+	code := websocket.CloseStatus(err)
+	if code == -1 {
+		code = websocket.StatusCode(closeCode.Load())
+	}
+	switch code {
 	case 4401:
 		return 0, &TunnelClose{Reason: "credential_revoked"}
 	case 4402:
@@ -157,7 +227,18 @@ func (rt *Runtime) connect(ctx context.Context, endpoint string, client *http.Cl
 
 type tunnelTransport struct {
 	io.ReadWriter
-	close func() error
+	close     func() error
+	closeCode *atomic.Int32
+}
+
+func (t tunnelTransport) Read(p []byte) (int, error) {
+	n, err := t.ReadWriter.Read(p)
+	if err != nil && t.closeCode != nil {
+		if code := websocket.CloseStatus(err); code != -1 {
+			t.closeCode.CompareAndSwap(-1, int32(code))
+		}
+	}
+	return n, err
 }
 
 func (t tunnelTransport) Close() error { return t.close() }

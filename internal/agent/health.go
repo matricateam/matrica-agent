@@ -2,9 +2,12 @@ package agent
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"math"
 	"net"
 	"net/http"
 	"sync"
@@ -13,18 +16,14 @@ import (
 	"time"
 )
 
-const (
-	probeInterval    = 5 * time.Second
-	snapshotInterval = 30 * time.Second
-	maxControlLine   = 64 << 10
-	maxProbeWorkers  = 32
-)
+const maxControlLine = 64 << 10
 
 type health struct {
-	ID      string `json:"resource_id"`
-	Status  string `json:"status"`
-	Latency *int64 `json:"latency_ms,omitempty"`
-	Reason  string `json:"reason,omitempty"`
+	ID         string     `json:"resource_id"`
+	Status     string     `json:"status"`
+	ObservedAt *time.Time `json:"observed_at,omitempty"`
+	Latency    *int64     `json:"latency_ms,omitempty"`
+	Reason     string     `json:"reason,omitempty"`
 }
 
 type healthReport struct {
@@ -35,30 +34,45 @@ type healthReport struct {
 
 // TunnelClose is a Gateway control notice for the authenticated session.
 type TunnelClose struct {
+	TunnelID  string
 	Reason    string
 	Retryable bool
 }
 
 func (e *TunnelClose) Error() string { return "Gateway closed the tunnel: " + e.Reason }
 
+type controlMessage struct {
+	Type      string `json:"type"`
+	TunnelID  string `json:"tunnel_id,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	Retryable *bool  `json:"retryable,omitempty"`
+}
+
 type probes struct {
-	mu      sync.Mutex
-	latest  healthReport
-	changed chan struct{}
-	done    chan struct{}
+	mu               sync.Mutex
+	latest           healthReport
+	configVersion    uint64
+	seq              uint64
+	changed          chan struct{}
+	done             chan struct{}
+	snapshotInterval time.Duration
 }
 
 func validateReportCapacity(resources []resource) error {
+	maxTime := time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC)
+	maxLatency := int64(math.MaxInt64)
 	worst := healthReport{
 		Type:       "resource_health",
 		Resources:  make([]health, len(resources)),
-		ObservedAt: time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC),
+		ObservedAt: maxTime,
 	}
 	for i, entry := range resources {
 		worst.Resources[i] = health{
-			ID:     entry.id,
-			Status: "unavailable",
-			Reason: "connection_refused",
+			ID:         entry.id,
+			Status:     "not_ready",
+			ObservedAt: &maxTime,
+			Latency:    &maxLatency,
+			Reason:     "connection_refused",
 		}
 	}
 	line, err := json.Marshal(worst)
@@ -69,40 +83,118 @@ func validateReportCapacity(resources []resource) error {
 }
 
 func (rt *Runtime) startProbes(ctx context.Context) *probes {
-	p := &probes{changed: make(chan struct{}), done: make(chan struct{})}
+	p := &probes{
+		changed:          make(chan struct{}),
+		done:             make(chan struct{}),
+		snapshotInterval: rt.snapshotInterval,
+	}
 	go func() {
 		defer close(p.done)
-		ticker := time.NewTicker(probeInterval)
+		ticker := time.NewTicker(rt.probeInterval)
 		defer ticker.Stop()
+
+		var lastVersion uint64
+		lastByID := make(map[string]health)
 		for {
-			report := healthReport{Type: "resource_health", Resources: make([]health, len(rt.resources))}
-			observed := make([]time.Time, len(rt.resources))
-			var pending sync.WaitGroup
-			workers := min(maxProbeWorkers, len(rt.resources))
-			for worker := 0; worker < workers; worker++ {
-				pending.Add(1)
-				go func() {
-					defer pending.Done()
-					for i := worker; i < len(rt.resources) && ctx.Err() == nil; i += workers {
-						report.Resources[i] = rt.probe(ctx, rt.resources[i])
-						observed[i] = time.Now().UTC()
-					}
-				}()
-			}
-			pending.Wait()
 			if ctx.Err() != nil {
 				return
 			}
-			report.ObservedAt = time.Now().UTC()
-			for _, at := range observed {
-				if at.Before(report.ObservedAt) {
-					report.ObservedAt = at
+			table, cfgCh := rt.currentRoutes()
+			if table.version != lastVersion {
+				lastByID = make(map[string]health)
+				lastVersion = table.version
+			}
+
+			roundCtx, roundCancel := context.WithTimeout(ctx, rt.probeRoundTimeout)
+			doneRound := make(chan struct{})
+			go func() {
+				select {
+				case <-cfgCh:
+					roundCancel()
+				case <-doneRound:
+				case <-ctx.Done():
+					roundCancel()
+				}
+			}()
+
+			results := make([]health, len(table.resources))
+			unfinished := make([]bool, len(table.resources))
+			sem := make(chan struct{}, rt.maxConcurrentProbes)
+			var pending sync.WaitGroup
+			aborted := false
+
+			for i, entry := range table.resources {
+				if entry.probeURL == "" {
+					results[i] = health{ID: entry.id, Status: "unknown"}
+					continue
+				}
+				select {
+				case sem <- struct{}{}:
+				case <-roundCtx.Done():
+					aborted = true
+				}
+				if aborted {
+					for j := i; j < len(table.resources); j++ {
+						if table.resources[j].probeURL == "" {
+							results[j] = health{ID: table.resources[j].id, Status: "unknown"}
+						} else {
+							unfinished[j] = true
+						}
+					}
+					break
+				}
+				pending.Add(1)
+				go func(idx int, res resource) {
+					defer pending.Done()
+					defer func() { <-sem }()
+					h, ok := rt.probeHTTP(ctx, roundCtx, res)
+					if ok {
+						results[idx] = h
+					} else {
+						unfinished[idx] = true
+					}
+				}(i, entry)
+			}
+			pending.Wait()
+			close(doneRound)
+			roundCancel()
+
+			if ctx.Err() != nil {
+				return
+			}
+			if current := rt.routes.Load(); current == nil || current.version != table.version {
+				continue
+			}
+
+			var oldest time.Time
+			for i, entry := range table.resources {
+				if unfinished[i] {
+					if prev, ok := lastByID[entry.id]; ok {
+						results[i] = prev
+					} else {
+						results[i] = health{ID: entry.id, Status: "unknown"}
+					}
+				} else if results[i].ObservedAt != nil {
+					lastByID[entry.id] = results[i]
+				}
+				if results[i].ObservedAt != nil && (oldest.IsZero() || results[i].ObservedAt.Before(oldest)) {
+					oldest = *results[i].ObservedAt
 				}
 			}
-			p.update(report)
+			if oldest.IsZero() {
+				oldest = rt.now().UTC()
+			}
+
+			p.update(healthReport{
+				Type:       "resource_health",
+				Resources:  results,
+				ObservedAt: oldest,
+			}, table.version)
+
 			select {
 			case <-ctx.Done():
 				return
+			case <-cfgCh:
 			case <-ticker.C:
 			}
 		}
@@ -110,91 +202,147 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 	return p
 }
 
-func (rt *Runtime) probe(ctx context.Context, entry resource) health {
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	start := time.Now()
-	var err error
-	if entry.healthURL != "" {
-		req, requestErr := http.NewRequestWithContext(ctx, http.MethodGet, entry.healthURL, nil)
-		if requestErr != nil {
-			return health{ID: entry.id, Status: "unavailable", Reason: "connection_failed"}
-		}
-		var response *http.Response
-		response, err = rt.healthClient.Do(req)
-		if err == nil {
-			_ = response.Body.Close()
-			if response.StatusCode < 200 || response.StatusCode >= 300 {
-				return health{ID: entry.id, Status: "unavailable", Reason: "http_status"}
-			}
-		}
-	} else {
-		var conn net.Conn
-		conn, err = (&net.Dialer{}).DialContext(ctx, "tcp", entry.address)
-		if err == nil {
-			_ = conn.Close()
-		}
+func (rt *Runtime) probeHTTP(sessionCtx, roundCtx context.Context, entry resource) (health, bool) {
+	if sessionCtx.Err() != nil || roundCtx.Err() != nil {
+		return health{}, false
 	}
-	switch {
-	case err == nil:
-		latency := time.Since(start).Milliseconds()
-		return health{ID: entry.id, Status: "ready", Latency: &latency}
-	case errors.Is(err, syscall.ECONNREFUSED):
-		return health{ID: entry.id, Status: "unavailable", Reason: "connection_refused"}
-	default:
+	probeCtx, probeCancel := context.WithTimeout(roundCtx, rt.probeTimeout)
+	defer probeCancel()
+
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, entry.probeURL, nil)
+	if err != nil {
+		return health{}, false
+	}
+	start := rt.now()
+	resp, err := rt.probeClient.Do(req)
+	observedAt := rt.now().UTC()
+	if sessionCtx.Err() != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return health{}, false
+	}
+	if err != nil {
+		if roundCtx.Err() != nil {
+			return health{}, false
+		}
+		if probeCtx.Err() == context.DeadlineExceeded {
+			return health{ID: entry.id, Status: "not_ready", ObservedAt: &observedAt, Reason: "timeout"}, true
+		}
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			return health{ID: entry.id, Status: "not_ready", ObservedAt: &observedAt, Reason: "connection_refused"}, true
+		}
 		var netErr net.Error
 		if errors.As(err, &netErr) && netErr.Timeout() {
-			return health{ID: entry.id, Status: "unavailable", Reason: "timeout"}
+			return health{ID: entry.id, Status: "not_ready", ObservedAt: &observedAt, Reason: "timeout"}, true
 		}
-		return health{ID: entry.id, Status: "unavailable", Reason: "connection_failed"}
+		return health{ID: entry.id, Status: "not_ready", ObservedAt: &observedAt, Reason: "connection_failed"}, true
 	}
+
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if sessionCtx.Err() != nil {
+		return health{}, false
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
+		latency := rt.now().Sub(start).Milliseconds()
+		if latency < 0 {
+			latency = 0
+		}
+		return health{ID: entry.id, Status: "ready", ObservedAt: &observedAt, Latency: &latency}, true
+	}
+	return health{ID: entry.id, Status: "not_ready", ObservedAt: &observedAt, Reason: "http_status"}, true
 }
 
-func (p *probes) update(report healthReport) {
+func (p *probes) update(report healthReport, configVersion uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	changed := p.latest.Type == ""
-	for i, previous := range p.latest.Resources {
-		changed = changed || previous.Status != report.Resources[i].Status
+	if configVersion < p.configVersion {
+		return
+	}
+	if configVersion == p.configVersion && !p.latest.ObservedAt.IsZero() && report.ObservedAt.Before(p.latest.ObservedAt) {
+		return
+	}
+	changed := p.latest.Type == "" || configVersion != p.configVersion || len(p.latest.Resources) != len(report.Resources)
+	if !changed {
+		for i, previous := range p.latest.Resources {
+			if previous.ID != report.Resources[i].ID || previous.Status != report.Resources[i].Status {
+				changed = true
+				break
+			}
+		}
 	}
 	p.latest = report
+	p.configVersion = configVersion
+	p.seq++
 	if changed {
 		close(p.changed)
 		p.changed = make(chan struct{})
 	}
 }
 
-func (p *probes) report(ctx context.Context, conn net.Conn, closeTunnel context.CancelCauseFunc) {
+func (p *probes) report(ctx context.Context, conn net.Conn, releaseSlot func(), onNotice func(CloseNotice)) {
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	readDone := make(chan struct{})
 	go func() {
+		defer close(readDone)
 		defer cancel()
 		scanner := bufio.NewScanner(conn)
 		scanner.Buffer(make([]byte, 4096), maxControlLine)
 		for scanner.Scan() {
-			var notice struct {
-				Type      string `json:"type"`
-				Reason    string `json:"reason"`
-				Retryable *bool  `json:"retryable"`
-			}
-			if json.Unmarshal(scanner.Bytes(), &notice) != nil || notice.Type != "close_notice" || notice.Retryable == nil {
+			line := bytes.TrimSpace(scanner.Bytes())
+			if len(line) == 0 {
 				continue
 			}
-			switch notice.Reason {
-			case "credential_revoked", "credential_expired", "session_replaced", "gateway_going_away":
-				closeTunnel(&TunnelClose{Reason: notice.Reason, Retryable: *notice.Retryable})
+			var msg controlMessage
+			if err := json.Unmarshal(line, &msg); err != nil {
+				return
+			}
+			if msg.Type == "close_notice" {
+				if msg.Retryable == nil || !isControlCloseReason(msg.Reason) {
+					continue
+				}
+				if onNotice != nil {
+					onNotice(CloseNotice{
+						Type:      msg.Type,
+						TunnelID:  msg.TunnelID,
+						Reason:    msg.Reason,
+						Retryable: *msg.Retryable,
+					})
+				}
 				return
 			}
 		}
 	}()
 
-	ticker := time.NewTicker(snapshotInterval)
+	defer func() {
+		<-readDone
+	}()
+	defer func() {
+		if releaseSlot != nil {
+			releaseSlot()
+		}
+		_ = conn.Close()
+	}()
+
+	ticker := time.NewTicker(p.snapshotInterval)
 	defer ticker.Stop()
-	for streamCtx.Err() == nil {
+	var lastSentSeq uint64
+	forceSnapshot := true
+	for {
+		if streamCtx.Err() != nil {
+			return
+		}
 		p.mu.Lock()
-		report, changed := p.latest, p.changed
+		report, seq, changed := p.latest, p.seq, p.changed
 		p.mu.Unlock()
-		if report.Type != "" {
+
+		if report.Type != "" && (forceSnapshot || seq != lastSentSeq) {
+			if streamCtx.Err() != nil {
+				return
+			}
 			line, err := json.Marshal(report)
 			if err != nil || len(line)+1 > maxControlLine {
 				return
@@ -202,19 +350,31 @@ func (p *probes) report(ctx context.Context, conn net.Conn, closeTunnel context.
 			if err := conn.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
 				return
 			}
-			if streamCtx.Err() != nil {
-				return
-			}
 			if _, err := conn.Write(append(line, '\n')); err != nil {
 				return
 			}
+			lastSentSeq = seq
+			forceSnapshot = false
 		}
 		select {
 		case <-streamCtx.Done():
 			return
 		case <-changed:
 		case <-ticker.C:
+			forceSnapshot = true
 		}
+	}
+}
+
+func isControlCloseReason(reason string) bool {
+	if isDefinitiveCredentialReason(reason) {
+		return true
+	}
+	switch reason {
+	case "session_replaced", "gateway_going_away":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -230,8 +390,8 @@ type acceptedStream struct {
 type streamListener struct {
 	net.Listener
 	ctx           context.Context
-	report        func(context.Context, net.Conn, context.CancelCauseFunc)
-	closeTunnel   context.CancelCauseFunc
+	report        func(context.Context, net.Conn, func(), func(CloseNotice))
+	onNotice      func(CloseNotice)
 	accepted      chan acceptedStream
 	acceptDone    chan struct{}
 	controls      sync.WaitGroup
@@ -293,9 +453,9 @@ func (l *streamListener) classify(conn net.Conn) {
 		go func() {
 			defer l.controls.Done()
 			defer stop()
-			l.report(l.ctx, conn, l.closeTunnel)
-			l.controlActive.Store(false)
-			_ = conn.Close()
+			l.report(l.ctx, conn, func() {
+				l.controlActive.Store(false)
+			}, l.onNotice)
 		}()
 		return
 	}

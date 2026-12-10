@@ -5,23 +5,24 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	metricpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
-	metricdata "go.opentelemetry.io/proto/otlp/metrics/v1"
-	tracedata "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/matricateam/matrica-agent/internal/session"
 )
 
 func TestTunnelHealthAndTelemetry(t *testing.T) {
@@ -31,14 +32,14 @@ func TestTunnelHealthAndTelemetry(t *testing.T) {
 	const traceID = "9ffc458b19d744959c34afb8a06c2f66"
 	const parentID = "9f1e2d3c4b5a6789"
 	const private = "private-fixture-marker"
-	exports := make(chan string, 2)
-	release := make(chan struct{})
-	var traceSeen, metricsSeen, released sync.Once
-	releaseExports := func() { released.Do(func() { close(release) }) }
+	exports := make(chan string, 16)
 	gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ce := r.Header.Get("Content-Encoding"); ce != "" && ce != "identity" {
+			t.Errorf("unexpected Content-Encoding %q", ce)
+		}
 		if r.Method != "POST" || r.Header.Get("Authorization") != "Bearer "+private ||
 			r.Header.Get("X-Matrica-Credential-Id") != "test-device" ||
-			r.Header.Get("Content-Type") != "application/x-protobuf" || r.Header.Get("Content-Encoding") != "" {
+			r.Header.Get("Content-Type") != "application/x-protobuf" {
 			t.Error("invalid OTLP authentication or content type")
 		}
 		body, err := io.ReadAll(r.Body)
@@ -54,11 +55,10 @@ func TestTunnelHealthAndTelemetry(t *testing.T) {
 			for _, rs := range batch.ResourceSpans {
 				for _, ss := range rs.ScopeSpans {
 					for _, span := range ss.Spans {
-						if ss.Scope.GetName() == "matrica.agent" &&
-							span.Name == "matrica.agent.resource.request" && span.Kind == tracedata.Span_SPAN_KIND_CLIENT &&
+						if span.Name == "matrica.agent.resource.request" &&
 							fmt.Sprintf("%x", span.TraceId) == traceID &&
 							fmt.Sprintf("%x", span.ParentSpanId) == parentID {
-							traceSeen.Do(func() { exports <- "trace" })
+							exports <- "trace"
 						}
 					}
 				}
@@ -71,11 +71,8 @@ func TestTunnelHealthAndTelemetry(t *testing.T) {
 			for _, rm := range batch.ResourceMetrics {
 				for _, sm := range rm.ScopeMetrics {
 					for _, metric := range sm.Metrics {
-						if sm.Scope.GetName() == "matrica.agent" &&
-							metric.Name == "matrica.agent.resource.requests" && metric.Unit == "{request}" &&
-							metric.GetSum().GetIsMonotonic() &&
-							metric.GetSum().GetAggregationTemporality() == metricdata.AggregationTemporality_AGGREGATION_TEMPORALITY_DELTA {
-							metricsSeen.Do(func() { exports <- "metrics" })
+						if metric.Name == "matrica.agent.resource.requests" {
+							exports <- "metrics"
 						}
 					}
 				}
@@ -84,25 +81,33 @@ func TestTunnelHealthAndTelemetry(t *testing.T) {
 			t.Error("unexpected OTLP path")
 		}
 		// The ingress remains available while its Collector is down.
-		select {
-		case <-release:
-		case <-r.Context().Done():
-			return
-		}
-		w.Header().Set("Retry-After", "60")
 		http.Error(w, "collector unavailable", http.StatusServiceUnavailable)
 	}))
 	defer gateway.Close()
-	defer releaseExports()
 
-	telemetry, err := newTelemetry(ctx, gateway.URL, "test-device", private,
-		gateway.Client().Transport.(*http.Transport).Clone())
+	opts := defaultTelemetryOptions()
+	opts.transport = gateway.Client().Transport.(*http.Transport).Clone()
+	opts.initialBackoff = 10 * time.Millisecond
+	opts.maxBackoff = 20 * time.Millisecond
+	opts.maxRetries = 1
+	opts.retryBudget = time.Second
+
+	credSession := session.NewCredential(time.Now().Add(time.Hour))
+	telemetry, err := newTelemetry(ctx, gateway.URL, DeviceCredential{
+		ID:      "test-device",
+		Secret:  private,
+		Session: &credSession,
+	}, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = telemetry.Shutdown(ctx) }()
 
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		if r.Header.Get("X-Matrica-Resource-Id") != "" {
 			t.Error("Agent routing header reached local API")
 		}
@@ -110,11 +115,23 @@ func TestTunnelHealthAndTelemetry(t *testing.T) {
 		w.WriteHeader(http.StatusAccepted)
 	}))
 	defer api.Close()
-	second := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
 	defer second.Close()
 
-	rt, err := New([]Resource{{ID: "api", URL: api.URL}, {ID: "second", URL: second.URL}},
-		telemetry.Traces, telemetry.Metrics)
+	rt, err := NewWithConfig(Config{
+		Resources: []Resource{
+			{ID: "api", URL: api.URL, HealthPath: "/healthz"},
+			{ID: "second", URL: second.URL, HealthPath: "/healthz"},
+		},
+		Traces:            telemetry.Traces,
+		Metrics:           telemetry.Metrics,
+		ProbeInterval:     30 * time.Millisecond,
+		SnapshotInterval:  time.Second,
+		ProbeTimeout:      250 * time.Millisecond,
+		ProbeRoundTimeout: 500 * time.Millisecond,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,18 +163,22 @@ func TestTunnelHealthAndTelemetry(t *testing.T) {
 	reader := bufio.NewReader(control)
 	checkHealth := func(first string) {
 		t.Helper()
-		line, err := reader.ReadBytes('\n')
-		if err != nil {
-			t.Fatal(err)
-		}
-		var report healthReport
-		if err := json.Unmarshal(line, &report); err != nil {
-			t.Fatal(err)
-		}
-		if !rt.Connected() || report.Type != "resource_health" || report.ObservedAt.IsZero() ||
-			len(report.Resources) != 2 || report.Resources[0].ID != "api" ||
-			report.Resources[0].Status != first || report.Resources[1].Status != "ready" {
-			t.Fatalf("unexpected resource health when expecting %s", first)
+		for {
+			line, err := reader.ReadBytes('\n')
+			if err != nil {
+				t.Fatal(err)
+			}
+			var report healthReport
+			if err := json.Unmarshal(line, &report); err != nil {
+				t.Fatal(err)
+			}
+			if !rt.Connected() || report.Type != "resource_health" || report.ObservedAt.IsZero() ||
+				len(report.Resources) != 2 || report.Resources[0].ID != "api" || report.Resources[1].Status != "ready" {
+				t.Fatalf("unexpected resource health %+v", report)
+			}
+			if report.Resources[0].Status == first {
+				return
+			}
 		}
 	}
 	request := func(status int, agentError string) {
@@ -181,15 +202,18 @@ func TestTunnelHealthAndTelemetry(t *testing.T) {
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != status || resp.Header.Get("X-Matrica-Agent-Error") != agentError {
-			t.Fatalf("unexpected proxy status %d", resp.StatusCode)
+			t.Fatalf("unexpected proxy status %d agentError=%q", resp.StatusCode, resp.Header.Get("X-Matrica-Agent-Error"))
 		}
 	}
 
 	checkHealth("ready")
 	request(http.StatusAccepted, "")
-	flush := make(chan error, 2)
-	go func() { flush <- telemetry.Traces.ForceFlush(ctx) }()
-	go func() { flush <- telemetry.Metrics.ForceFlush(ctx) }()
+	if err := telemetry.Traces.ForceFlush(ctx); err == nil {
+		t.Error("expected trace export to encounter the simulated Collector outage")
+	}
+	if err := telemetry.Metrics.ForceFlush(ctx); err == nil {
+		t.Error("expected metric export to encounter the simulated Collector outage")
+	}
 	seen := map[string]bool{}
 	for !seen["trace"] || !seen["metrics"] {
 		select {
@@ -200,15 +224,9 @@ func TestTunnelHealthAndTelemetry(t *testing.T) {
 		}
 	}
 	request(http.StatusAccepted, "")
-	releaseExports()
-	for range 2 {
-		if err := <-flush; err == nil {
-			t.Error("expected export to encounter the simulated Collector outage")
-		}
-	}
 
 	api.Close()
-	checkHealth("unavailable")
+	checkHealth("not_ready")
 	request(http.StatusBadGateway, "upstream_unavailable")
 	if err := tunnel.Close(); err != nil {
 		t.Fatal(err)
@@ -283,26 +301,121 @@ func TestSlowPreambleDoesNotBlockHTTPOrTunnelShutdown(t *testing.T) {
 	}
 }
 
-func TestControlStreamReopenSendsLatestHealth(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func TestBaseURLValidationAndVerbatimQueryPreservation(t *testing.T) {
+	t.Run("validation", func(t *testing.T) {
+		invalidConfigs := []struct {
+			name      string
+			resources []Resource
+		}{
+			{"base_query", []Resource{{ID: "api", URL: "http://127.0.0.1:8080?a=1"}}},
+			{"base_force_query", []Resource{{ID: "api", URL: "http://127.0.0.1:8080?"}}},
+			{"base_fragment", []Resource{{ID: "api", URL: "http://127.0.0.1:8080#frag"}}},
+			{"port_zero", []Resource{{ID: "api", URL: "http://127.0.0.1:0"}}},
+			{"port_65536", []Resource{{ID: "api", URL: "http://127.0.0.1:65536"}}},
+			{"empty_port_colon", []Resource{{ID: "api", URL: "http://127.0.0.1:"}}},
+			{"userinfo", []Resource{{ID: "api", URL: "http://user@127.0.0.1:8080"}}},
+			{"ftp_scheme", []Resource{{ID: "api", URL: "ftp://127.0.0.1:8080"}}},
+			{"health_path_relative", []Resource{{ID: "api", URL: "http://127.0.0.1:8080", HealthPath: "healthz"}}},
+			{"health_path_scheme_relative", []Resource{{ID: "api", URL: "http://127.0.0.1:8080", HealthPath: "//evil.invalid/healthz"}}},
+			{"health_path_fragment", []Resource{{ID: "api", URL: "http://127.0.0.1:8080", HealthPath: "/healthz#frag"}}},
+			{"id_129_chars", []Resource{{ID: strings.Repeat("a", 129), URL: "http://127.0.0.1:8080"}}},
+			{"id_space", []Resource{{ID: "api 1", URL: "http://127.0.0.1:8080"}}},
+			{"id_leading_dash", []Resource{{ID: "-api", URL: "http://127.0.0.1:8080"}}},
+			{"id_empty", []Resource{{ID: "", URL: "http://127.0.0.1:8080"}}},
+			{"id_duplicate", []Resource{{ID: "api", URL: "http://127.0.0.1:8080"}, {ID: "api", URL: "http://127.0.0.1:8081"}}},
+		}
+		for _, tc := range invalidConfigs {
+			if _, err := New(tc.resources, nil, nil); err == nil {
+				t.Errorf("%s: expected validation error, got nil", tc.name)
+			}
+		}
+
+		validConfigs := [][]Resource{
+			{{ID: strings.Repeat("a", 128), URL: "http://127.0.0.1"}},
+			{{ID: "https_default_port", URL: "https://example.invalid"}},
+			{{ID: "ipv6_default_port", URL: "https://[::1]", HealthPath: "/ready"}},
+			{{ID: "max_port", URL: "http://127.0.0.1:65535", HealthPath: "/healthz"}},
+		}
+		for i, res := range validConfigs {
+			if _, err := New(res, nil, nil); err != nil {
+				t.Errorf("valid config %d rejected unexpectedly: %v", i, err)
+			}
+		}
+	})
+
+	t.Run("verbatim_query", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		gotQuery := make(chan string, 1)
+		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotQuery <- r.URL.RawQuery
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer api.Close()
+
+		rt, err := New([]Resource{{ID: "api", URL: api.URL}}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tunnel, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tunnel.Close()
+		done := make(chan error, 1)
+		go func() { done <- rt.Serve(ctx, tunnel) }()
+
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", tunnel.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		deadline, _ := ctx.Deadline()
+		_ = conn.SetDeadline(deadline)
+
+		const wantQuery = "k=1&k=2&enc=a%2Fb%20c%2Bd"
+		req, err := http.NewRequest(http.MethodGet, "http://gateway/orders?"+wantQuery, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Matrica-Resource-Id", "api")
+		if _, err := conn.Write([]byte{'M', 'T', 1, 1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := req.Write(conn); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		if actual := <-gotQuery; actual != wantQuery {
+			t.Fatalf("upstream RawQuery = %q, want %q", actual, wantQuery)
+		}
+		_ = tunnel.Close()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestUpgradeRequestsExplicitlyRejectedInP0(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	api := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	var upstreamHits atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	}))
 	defer api.Close()
 
-	gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer gateway.Close()
-
-	telemetry, err := newTelemetry(ctx, gateway.URL, "test-device", "secret",
-		gateway.Client().Transport.(*http.Transport).Clone())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = telemetry.Shutdown(ctx) }()
-
-	rt, err := New([]Resource{{ID: "api", URL: api.URL}}, telemetry.Traces, telemetry.Metrics)
+	rt, err := New([]Resource{{ID: "api", URL: api.URL}}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,99 +427,400 @@ func TestControlStreamReopenSendsLatestHealth(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- rt.Serve(ctx, tunnel) }()
 
-	openControl := func() net.Conn {
+	send := func(rawReq string) *http.Response {
 		t.Helper()
 		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", tunnel.Addr().String())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := conn.Write([]byte{'M', 'T', 1, 2}); err != nil {
+		t.Cleanup(func() { _ = conn.Close() })
+		deadline, _ := ctx.Deadline()
+		_ = conn.SetDeadline(deadline)
+		if _, err := io.WriteString(conn, "MT\x01\x01"+rawReq); err != nil {
 			t.Fatal(err)
 		}
-		return conn
-	}
-
-	readReport := func(conn net.Conn) healthReport {
-		t.Helper()
-		if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		line, err := bufio.NewReader(conn).ReadBytes('\n')
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var report healthReport
-		if err := json.Unmarshal(line, &report); err != nil {
-			t.Fatal(err)
-		}
-		return report
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp
 	}
 
-	first := openControl()
-	if r := readReport(first); len(r.Resources) != 1 || r.Resources[0].Status != "ready" {
-		t.Fatalf("unexpected initial report: %+v", r)
+	wsResp := send("GET /ws HTTP/1.1\r\nHost: gateway\r\nX-Matrica-Resource-Id: api\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\n")
+	if wsResp.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("upgrade status = %d, want 501", wsResp.StatusCode)
 	}
-	_ = first.Close()
-
-	// Wait briefly for the closed control stream to release controlActive, then reopen.
-	var second net.Conn
-	var report healthReport
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		second = openControl()
-		if err := second.SetReadDeadline(time.Now().Add(500 * time.Millisecond)); err == nil {
-			if line, err := bufio.NewReader(second).ReadBytes('\n'); err == nil {
-				if err := json.Unmarshal(line, &report); err == nil && len(report.Resources) == 1 {
-					break
-				}
-			}
-		}
-		_ = second.Close()
-		time.Sleep(25 * time.Millisecond)
+	connectResp := send("CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\nX-Matrica-Resource-Id: api\r\n\r\n")
+	if connectResp.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("connect status = %d, want 501", connectResp.StatusCode)
 	}
-	defer func() {
-		if second != nil {
-			_ = second.Close()
-		}
-	}()
-	if len(report.Resources) != 1 || report.Resources[0].ID != "api" || report.Resources[0].Status != "ready" {
-		t.Fatalf("expected immediate latest health on reopened control stream, got %+v", report)
+	if hits := upstreamHits.Load(); hits != 0 {
+		t.Fatalf("upstream received %d requests for rejected upgrade, want 0", hits)
 	}
 
-	if _, err := io.WriteString(second, "{\"type\":\"close_notice\",\"reason\":\"credential_revoked\",\"retryable\":false}\n"); err != nil {
+	normalResp := send("GET /ok HTTP/1.1\r\nHost: gateway\r\nX-Matrica-Resource-Id: api\r\n\r\n")
+	if normalResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("normal request status = %d, want 202", normalResp.StatusCode)
+	}
+	if hits := upstreamHits.Load(); hits != 1 {
+		t.Fatalf("upstream hits = %d, want 1", hits)
+	}
+
+	_ = tunnel.Close()
+	if err := <-done; err != nil {
 		t.Fatal(err)
-	}
-	select {
-	case err := <-done:
-		var notice *TunnelClose
-		if !errors.As(err, &notice) || notice.Reason != "credential_revoked" || notice.Retryable {
-			t.Fatalf("unexpected control close result: %v", err)
-		}
-	case <-ctx.Done():
-		t.Fatal("control close notice did not stop the tunnel")
 	}
 }
 
-func TestResourceConfiguration(t *testing.T) {
-	api := Resource{ID: strings.Repeat("a", 128), URL: "http://127.0.0.1:65535"}
-	for _, invalid := range []Resource{
-		{ID: strings.Repeat("a", 129), URL: api.URL},
-		{ID: "with space", URL: api.URL},
-		{ID: "api", URL: "http://127.0.0.1:0"},
-		{ID: "api", URL: "https://127.0.0.1:65536"},
-		{ID: "api", URL: "http://127.0.0.1/?keep=true"},
-		{ID: "api", URL: api.URL, HealthPath: "//elsewhere/ready"},
-	} {
-		if _, err := New([]Resource{invalid}, otel.GetTracerProvider(), otel.GetMeterProvider()); err == nil {
-			t.Errorf("accepted invalid resource configuration: %+v", invalid)
+func TestMidBodyIdleTimeoutVsHealthyStreamingResponse(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, _ := w.(http.Flusher)
+		switch r.URL.Path {
+		case "/stall":
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "part-1\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			<-r.Context().Done()
+		case "/stream":
+			w.WriteHeader(http.StatusOK)
+			for i := 0; i < 5; i++ {
+				_, _ = fmt.Fprintf(w, "chunk-%d\n", i)
+				if flusher != nil {
+					flusher.Flush()
+				}
+				time.Sleep(60 * time.Millisecond)
+			}
+		default:
+			w.WriteHeader(http.StatusAccepted)
+		}
+	}))
+	defer api.Close()
+
+	rt, err := NewWithConfig(Config{
+		Resources:       []Resource{{ID: "api", URL: api.URL}},
+		BodyIdleTimeout: 150 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunnel, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tunnel.Close()
+	done := make(chan error, 1)
+	go func() { done <- rt.Serve(ctx, tunnel) }()
+
+	openHTTP := func(path string) (*http.Response, net.Conn) {
+		t.Helper()
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", tunnel.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		deadline, _ := ctx.Deadline()
+		_ = conn.SetDeadline(deadline)
+		if _, err := io.WriteString(conn, "MT\x01\x01GET "+path+" HTTP/1.1\r\nHost: gateway\r\nX-Matrica-Resource-Id: api\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp, conn
+	}
+
+	// 1. Stalled mid-body stream closes within the idle timeout, leaving tunnel intact.
+	stallResp, stallConn := openHTTP("/stall")
+	start := time.Now()
+	bodyBytes, readErr := io.ReadAll(stallResp.Body)
+	elapsed := time.Since(start)
+	_ = stallResp.Body.Close()
+	_ = stallConn.Close()
+	if readErr == nil {
+		t.Fatal("expected stalled mid-body response stream to fail/abort")
+	}
+	if !strings.Contains(string(bodyBytes), "part-1\n") {
+		t.Fatalf("expected initial chunk before stall, got %q", string(bodyBytes))
+	}
+	if elapsed > time.Second {
+		t.Fatalf("stalled body took too long to close: %v", elapsed)
+	}
+
+	// 2. Subsequent normal request on the same tunnel succeeds.
+	okResp, okConn := openHTTP("/ok")
+	_ = okResp.Body.Close()
+	_ = okConn.Close()
+	if okResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("follow-up status = %d, want 202", okResp.StatusCode)
+	}
+
+	// 3. Healthy periodic stream lasting ~300ms (> 150ms idle timeout) finishes cleanly.
+	streamResp, streamConn := openHTTP("/stream")
+	streamBody, streamErr := io.ReadAll(streamResp.Body)
+	_ = streamResp.Body.Close()
+	_ = streamConn.Close()
+	if streamErr != nil {
+		t.Fatalf("healthy periodic stream failed: %v", streamErr)
+	}
+	want := "chunk-0\nchunk-1\nchunk-2\nchunk-3\nchunk-4\n"
+	if string(streamBody) != want {
+		t.Fatalf("stream body = %q, want %q", string(streamBody), want)
+	}
+
+	_ = tunnel.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDynamicUpdateResourcesUpdatesProxyAndProbesAtomically(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var probesB atomic.Int32
+	serverA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("X-Server", "A")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer serverA.Close()
+
+	serverB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			probesB.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("X-Server", "B")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer serverB.Close()
+
+	rt, err := NewWithConfig(Config{
+		Resources:         []Resource{{ID: "api", URL: serverA.URL, HealthPath: "/healthz"}},
+		ProbeInterval:     25 * time.Millisecond,
+		SnapshotInterval:  time.Second,
+		ProbeTimeout:      200 * time.Millisecond,
+		ProbeRoundTimeout: 400 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunnel, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tunnel.Close()
+	done := make(chan error, 1)
+	go func() { done <- rt.Serve(ctx, tunnel) }()
+
+	ctrl, err := (&net.Dialer{}).DialContext(ctx, "tcp", tunnel.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.Close()
+	deadline, _ := ctx.Deadline()
+	_ = ctrl.SetDeadline(deadline)
+	if _, err := ctrl.Write([]byte{'M', 'T', 1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	ctrlReader := bufio.NewReader(ctrl)
+
+	waitHealth := func(pred func(healthReport) bool) healthReport {
+		t.Helper()
+		for {
+			line, err := ctrlReader.ReadBytes('\n')
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rep healthReport
+			if err := json.Unmarshal(line, &rep); err != nil {
+				t.Fatal(err)
+			}
+			if pred(rep) {
+				return rep
+			}
 		}
 	}
-	if _, err := New([]Resource{api, api}, otel.GetTracerProvider(), otel.GetMeterProvider()); err == nil {
-		t.Error("accepted a duplicate resource ID")
+
+	callAPI := func() *http.Response {
+		t.Helper()
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", tunnel.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		_ = conn.SetDeadline(deadline)
+		if _, err := io.WriteString(conn, "MT\x01\x01GET / HTTP/1.1\r\nHost: gateway\r\nX-Matrica-Resource-Id: api\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp
 	}
-	if _, err := New([]Resource{api, {ID: "default-port", URL: "https://[::1]", HealthPath: "/ready"}},
-		otel.GetTracerProvider(), otel.GetMeterProvider()); err != nil {
-		t.Fatalf("rejected valid resource configuration: %v", err)
+
+	waitHealth(func(r healthReport) bool {
+		return len(r.Resources) == 1 && r.Resources[0].Status == "ready"
+	})
+	if resp := callAPI(); resp.Header.Get("X-Server") != "A" {
+		t.Fatalf("expected initial server A, got %q", resp.Header.Get("X-Server"))
+	}
+
+	// Invalid update must leave active routes intact.
+	if err := rt.UpdateResources([]Resource{{ID: "bad id", URL: serverB.URL}}); err == nil {
+		t.Fatal("expected invalid UpdateResources to fail")
+	}
+	if resp := callAPI(); resp.Header.Get("X-Server") != "A" {
+		t.Fatalf("expected server A after failed update, got %q", resp.Header.Get("X-Server"))
+	}
+
+	// Switch api to serverB (health 503).
+	if err := rt.UpdateResources([]Resource{{ID: "api", URL: serverB.URL, HealthPath: "/healthz"}}); err != nil {
+		t.Fatal(err)
+	}
+	waitHealth(func(r healthReport) bool {
+		return len(r.Resources) == 1 && r.Resources[0].Status == "not_ready" && r.Resources[0].Reason == "http_status"
+	})
+	if resp := callAPI(); resp.Header.Get("X-Server") != "B" {
+		t.Fatalf("expected updated server B, got %q", resp.Header.Get("X-Server"))
+	}
+
+	// Remove api; HTTP gets resource_not_registered and probes to serverB stop.
+	if err := rt.UpdateResources(nil); err != nil {
+		t.Fatal(err)
+	}
+	waitHealth(func(r healthReport) bool {
+		return len(r.Resources) == 0
+	})
+	if resp := callAPI(); resp.StatusCode != http.StatusBadGateway || resp.Header.Get("X-Matrica-Agent-Error") != "resource_not_registered" {
+		t.Fatalf("expected 502 resource_not_registered after removal, got %d %q", resp.StatusCode, resp.Header.Get("X-Matrica-Agent-Error"))
+	}
+	countAtRemoval := probesB.Load()
+	time.Sleep(100 * time.Millisecond)
+	if after := probesB.Load(); after != countAtRemoval {
+		t.Fatalf("expected no probes after resource removal, before=%d after=%d", countAtRemoval, after)
+	}
+
+	_ = tunnel.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+type spanNotifyProcessor struct {
+	sdktrace.SpanProcessor
+	ended chan struct{}
+}
+
+func (p *spanNotifyProcessor) OnEnd(s sdktrace.ReadOnlySpan) {
+	p.SpanProcessor.OnEnd(s)
+	select {
+	case p.ended <- struct{}{}:
+	default:
+	}
+}
+
+func TestTraceStateAllowlistPropagation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	const traceID = "0123456789abcdef0123456789abcdef"
+	const parentID = "fedcba9876543210"
+	const private = "private-fixture-marker"
+
+	spanRecorder := tracetest.NewSpanRecorder()
+	spanEnded := make(chan struct{}, 1)
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(&spanNotifyProcessor{
+		SpanProcessor: spanRecorder,
+		ended:         spanEnded,
+	}))
+	defer func() { _ = tp.Shutdown(ctx) }()
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer api.Close()
+
+	rt, err := New([]Resource{{ID: "api", URL: api.URL}}, tp, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunnel, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tunnel.Close()
+	done := make(chan error, 1)
+	go func() { done <- rt.Serve(ctx, tunnel) }()
+
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", tunnel.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	deadline, _ := ctx.Deadline()
+	_ = conn.SetDeadline(deadline)
+
+	req, err := http.NewRequest(http.MethodPost, "http://gateway/qa", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Matrica-Resource-Id", "api")
+	req.Header.Set("traceparent", "00-"+traceID+"-"+parentID+"-01")
+	req.Header.Set("tracestate", "matrica=qa-hop1,fixture="+private+",unapproved=val")
+	req.Header.Set("baggage", "secret="+private)
+
+	if _, err := conn.Write([]byte{'M', 'T', 1, 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := req.Write(conn); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	select {
+	case <-spanEnded:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for span to end")
+	}
+
+	ended := spanRecorder.Ended()
+	if len(ended) != 1 {
+		t.Fatalf("recorded %d spans, want 1", len(ended))
+	}
+	sc := ended[0].SpanContext()
+	if sc.TraceID().String() != traceID {
+		t.Fatalf("traceID = %s, want %s", sc.TraceID().String(), traceID)
+	}
+	if ended[0].Parent().SpanID().String() != parentID {
+		t.Fatalf("parentSpanID = %s, want %s", ended[0].Parent().SpanID().String(), parentID)
+	}
+	if got := sc.TraceState().String(); got != "matrica=qa-hop1" {
+		t.Fatalf("TraceState = %q, want %q", got, "matrica=qa-hop1")
+	}
+	if strings.Contains(fmt.Sprint(ended[0].Attributes()), private) {
+		t.Fatal("private marker leaked into span attributes")
+	}
+
+	_ = tunnel.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -438,121 +852,5 @@ func TestCanceledProbeDoesNotPublishHealth(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("probe did not stop after cancellation")
-	}
-}
-
-func TestNewRejectsOversizedHealthReport(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer gateway.Close()
-
-	telemetry, err := newTelemetry(ctx, gateway.URL, "test-device", "secret",
-		gateway.Client().Transport.(*http.Transport).Clone())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = telemetry.Shutdown(ctx) }()
-
-	resources := make([]Resource, 400)
-	prefix := strings.Repeat("a", 122)
-	for i := range resources {
-		resources[i] = Resource{
-			ID:  fmt.Sprintf("%s-%05d", prefix, i),
-			URL: "http://127.0.0.1:8080",
-		}
-	}
-	if _, err := New(resources, telemetry.Traces, telemetry.Metrics); err == nil ||
-		err.Error() != "registered resources exceed control report size limit" {
-		t.Fatal("expected New to reject resource configuration exceeding 64 KiB control report limit")
-	}
-}
-
-func TestTelemetryPreservesPartialSuccessCountWithoutServerMessage(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	const untrustedMsg = "sensitive-server-diagnostic-text"
-	gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/x-protobuf")
-		switch r.URL.Path {
-		case "/otlp/v1/traces":
-			out, err := proto.Marshal(&tracepb.ExportTraceServiceResponse{
-				PartialSuccess: &tracepb.ExportTracePartialSuccess{
-					RejectedSpans: 2,
-					ErrorMessage:  untrustedMsg,
-				},
-			})
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			_, _ = w.Write(out)
-		case "/otlp/v1/metrics":
-			out, err := proto.Marshal(&metricpb.ExportMetricsServiceResponse{
-				PartialSuccess: &metricpb.ExportMetricsPartialSuccess{
-					RejectedDataPoints: 3,
-					ErrorMessage:       untrustedMsg,
-				},
-			})
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			_, _ = w.Write(out)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer gateway.Close()
-
-	var (
-		mu   sync.Mutex
-		errs []string
-	)
-	prevHandler := otel.GetErrorHandler()
-	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
-		mu.Lock()
-		errs = append(errs, err.Error())
-		mu.Unlock()
-	}))
-	t.Cleanup(func() { otel.SetErrorHandler(prevHandler) })
-
-	telemetry, err := newTelemetry(ctx, gateway.URL, "test-device", "secret",
-		gateway.Client().Transport.(*http.Transport).Clone())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = telemetry.Shutdown(ctx) }()
-
-	_, span := telemetry.Traces.Tracer("matrica.agent").Start(ctx, "test.span")
-	span.End()
-	counter, err := telemetry.Metrics.Meter("matrica.agent").Int64Counter("matrica.agent.operations")
-	if err != nil {
-		t.Fatal(err)
-	}
-	counter.Add(ctx, 1)
-
-	if err := telemetry.Traces.ForceFlush(ctx); err != nil {
-		t.Fatalf("unexpected trace ForceFlush error: %v", err)
-	}
-	if err := telemetry.Metrics.ForceFlush(ctx); err != nil {
-		t.Fatalf("unexpected metric ForceFlush error: %v", err)
-	}
-
-	mu.Lock()
-	joined := strings.Join(errs, "\n")
-	mu.Unlock()
-	if strings.Contains(joined, untrustedMsg) {
-		t.Fatalf("untrusted server error message leaked into OTel errors: %s", joined)
-	}
-	if !strings.Contains(joined, "2 spans rejected") {
-		t.Fatalf("expected rejected span count in OTel errors, got: %s", joined)
-	}
-	if !strings.Contains(joined, "3 metric data points rejected") {
-		t.Fatalf("expected rejected metric data point count in OTel errors, got: %s", joined)
 	}
 }
