@@ -201,6 +201,68 @@ func TestTunnelHealthAndTelemetry(t *testing.T) {
 	}
 }
 
+func TestSlowPreambleDoesNotBlockHTTPOrTunnelShutdown(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer api.Close()
+	rt, err := New([]Resource{{ID: "api", URL: api.URL}}, otel.GetTracerProvider(), otel.GetMeterProvider())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunnel, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tunnel.Close()
+
+	done := make(chan error, 1)
+	go func() { done <- rt.Serve(ctx, tunnel) }()
+	dial := func() net.Conn {
+		t.Helper()
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", tunnel.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn
+	}
+	slow := dial()
+	if _, err := slow.Write([]byte{'M'}); err != nil {
+		t.Fatal(err)
+	}
+	fast := dial()
+	deadline, _ := ctx.Deadline()
+	if err := fast.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(fast, "MT\x01\x01GET / HTTP/1.1\r\nHost: gateway\r\nX-Matrica-Resource-Id: api\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	response, err := http.ReadResponse(bufio.NewReader(fast), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusAccepted {
+		t.Fatalf("HTTP status = %d, want 202", response.StatusCode)
+	}
+
+	if err := tunnel.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("shutdown waited for the incomplete preamble")
+	}
+}
+
 func TestControlStreamReopenSendsLatestHealth(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

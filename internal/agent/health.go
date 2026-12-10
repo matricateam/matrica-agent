@@ -159,39 +159,93 @@ func (p *probes) report(ctx context.Context, conn net.Conn) {
 	}
 }
 
-// HTTP streams are handed to net/http. The one control stream is kept
-// separate so a stalled control write cannot block a proxied request.
+const maxPendingPreambles = 32
+
+type acceptedStream struct {
+	conn net.Conn
+	err  error
+}
+
+// streamListener classifies streams concurrently before handing HTTP streams
+// to net/http. Control reporting runs independently of preamble reads.
 type streamListener struct {
 	net.Listener
 	ctx           context.Context
 	report        func(context.Context, net.Conn)
+	accepted      chan acceptedStream
+	acceptDone    chan struct{}
 	controls      sync.WaitGroup
 	controlActive atomic.Bool
 }
 
 func (l *streamListener) Accept() (net.Conn, error) {
+	select {
+	case stream, ok := <-l.accepted:
+		if !ok {
+			return nil, net.ErrClosed
+		}
+		return stream.conn, stream.err
+	case <-l.ctx.Done():
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *streamListener) dispatch() {
+	defer close(l.acceptDone)
+	defer close(l.accepted)
+	var pending sync.WaitGroup
+	defer pending.Wait()
+	slots := make(chan struct{}, maxPendingPreambles)
 	for {
+		select {
+		case slots <- struct{}{}:
+		case <-l.ctx.Done():
+			return
+		}
+
 		conn, err := l.Listener.Accept()
 		if err != nil {
-			return nil, err
+			select {
+			case l.accepted <- acceptedStream{err: err}:
+			case <-l.ctx.Done():
+			}
+			<-slots
+			if temporary, ok := err.(interface{ Temporary() bool }); ok && temporary.Temporary() {
+				continue
+			}
+			return
 		}
-		stop := context.AfterFunc(l.ctx, func() { _ = conn.Close() })
-		kind, err := readStreamType(conn)
-		if err == nil && kind == 2 && l.controlActive.CompareAndSwap(false, true) {
-			l.controls.Add(1)
-			go func() {
-				defer l.controls.Done()
-				defer l.controlActive.Store(false)
-				defer stop()
-				defer conn.Close()
-				l.report(l.ctx, conn)
-			}()
-			continue
-		}
-		stop()
-		if err == nil && kind == 1 {
-			return conn, nil
-		}
-		_ = conn.Close()
+
+		pending.Add(1)
+		go func() {
+			defer pending.Done()
+			defer func() { <-slots }()
+			l.classify(conn)
+		}()
 	}
+}
+
+func (l *streamListener) classify(conn net.Conn) {
+	stop := context.AfterFunc(l.ctx, func() { _ = conn.Close() })
+	kind, err := readStreamType(conn)
+	if err == nil && kind == 2 && l.controlActive.CompareAndSwap(false, true) {
+		l.controls.Add(1)
+		go func() {
+			defer l.controls.Done()
+			defer stop()
+			l.report(l.ctx, conn)
+			l.controlActive.Store(false)
+			_ = conn.Close()
+		}()
+		return
+	}
+	defer stop()
+	if err == nil && kind == 1 {
+		select {
+		case l.accepted <- acceptedStream{conn: conn}:
+			return
+		case <-l.ctx.Done():
+		}
+	}
+	_ = conn.Close()
 }

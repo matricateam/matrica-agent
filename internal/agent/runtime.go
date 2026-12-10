@@ -141,7 +141,14 @@ func (rt *Runtime) Serve(ctx context.Context, tunnel net.Listener) error {
 		<-probe.done
 	}()
 
-	streams := &streamListener{Listener: tunnel, ctx: ctx, report: probe.report}
+	streams := &streamListener{
+		Listener:   tunnel,
+		ctx:        ctx,
+		report:     probe.report,
+		accepted:   make(chan acceptedStream),
+		acceptDone: make(chan struct{}),
+	}
+	go streams.dispatch()
 	server := &http.Server{
 		Handler:           http.HandlerFunc(rt.serveHTTP),
 		BaseContext:       func(net.Listener) context.Context { return ctx },
@@ -154,6 +161,7 @@ func (rt *Runtime) Serve(ctx context.Context, tunnel net.Listener) error {
 	err := server.Serve(streams)
 	cancel()
 	_ = server.Close()
+	<-streams.acceptDone
 	streams.controls.Wait()
 	if errors.Is(err, net.ErrClosed) || errors.Is(err, http.ErrServerClosed) {
 		return nil
