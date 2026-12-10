@@ -1,4 +1,4 @@
-// Command matrica-agent enrolls this Linux device in a Matrica Workspace
+// Command matrica-agent enrolls a Linux device, runs its Gateway tunnel,
 // and recovers the same node after its credential expires or is revoked.
 //
 // Tokens are read from standard input, never from arguments, so they do
@@ -28,11 +28,13 @@ const usage = `استفاده:
   matrica-agent enroll [--approval headless|manual] [--hostname NAME] [--control URL] [--config-dir DIR]
   matrica-agent recover [--node NODE_ID] [--control URL] [--config-dir DIR]
   matrica-agent status [--config-dir DIR]
+  matrica-agent run [--gateway URL] [--resources FILE] [--config-dir DIR]
 
 بدون --approval، توکن ثبت از ورودی استاندارد خوانده می‌شود.
 --node فقط وقتی لازم است که اعتباری روی این دستگاه ذخیره نشده باشد؛
 در غیر این صورت Node ذخیره‌شده مرجع است و باید با --node یکی باشد.
 نشانی Control Plane را می‌توانید با MATRICA_CONTROL_URL هم بدهید.
+نشانی HTTPS درگاه را می‌توانید با MATRICA_GATEWAY_URL هم بدهید.
 `
 
 func main() {
@@ -47,6 +49,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return 2
 	}
 	cmd, args := args[0], args[1:]
+	if cmd == "run" {
+		return runTunnel(ctx, args, stderr, now)
+	}
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	controlURL := fs.String("control", os.Getenv("MATRICA_CONTROL_URL"), "نشانی Control Plane")
@@ -57,15 +62,11 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	dir := *configDir
-	if dir == "" {
-		var err error
-		if dir, err = credstore.DefaultDir(); err != nil {
-			fmt.Fprintln(stderr, "پوشهٔ تنظیمات کاربر پیدا نشد:", err)
-			return 1
-		}
+	store, err := credentialStore(*configDir)
+	if err != nil {
+		fmt.Fprintln(stderr, "پوشهٔ تنظیمات کاربر پیدا نشد:", err)
+		return 1
 	}
-	store := &credstore.Store{Dir: dir}
 	in := bufio.NewReader(stdin)
 
 	if cmd == "status" {
@@ -125,6 +126,17 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	fmt.Fprintf(stdout, "دستگاه ثبت شد. node_id=%s، اعتبار تا %s معتبر است.\n", rec.NodeID, rec.ExpiresAt.UTC().Format(time.RFC3339))
 	return 0
+}
+
+func credentialStore(dir string) (*credstore.Store, error) {
+	if dir == "" {
+		var err error
+		dir, err = credstore.DefaultDir()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &credstore.Store{Dir: dir}, nil
 }
 
 func status(store *credstore.Store, stdout, stderr io.Writer, now time.Time) int {
