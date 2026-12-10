@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/yamux"
 	"github.com/matricateam/matrica-agent/internal/session"
 )
 
@@ -810,5 +811,193 @@ func TestNewRejectsOversizedHealthReport(t *testing.T) {
 	}
 	if _, err := New(resources, nil, nil); err == nil {
 		t.Fatal("expected New to reject resource configuration exceeding 64 KiB control report limit")
+	}
+}
+
+type yamuxObservedFailWriteConn struct {
+	net.Conn
+	failAt      int32
+	writes      atomic.Int32
+	readOnce    sync.Once
+	readStopped chan struct{}
+}
+
+func (c *yamuxObservedFailWriteConn) Write(p []byte) (int, error) {
+	if c.writes.Add(1) == c.failAt {
+		return 0, errors.New("injected control write failure")
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *yamuxObservedFailWriteConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err != nil {
+		c.readOnce.Do(func() { close(c.readStopped) })
+	}
+	return n, err
+}
+
+type yamuxFirstControlWrapListener struct {
+	net.Listener
+	wrapped     atomic.Bool
+	readStopped chan struct{}
+}
+
+func (l *yamuxFirstControlWrapListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	if l.wrapped.CompareAndSwap(false, true) {
+		return &yamuxObservedFailWriteConn{
+			Conn:        conn,
+			failAt:      2,
+			readStopped: l.readStopped,
+		}, nil
+	}
+	return conn, nil
+}
+
+func TestControlStreamReaderExitsWithoutPeerCloseOnYamux(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var healthStatus atomic.Int32
+	healthStatus.Store(http.StatusOK)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(int(healthStatus.Load()))
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer api.Close()
+
+	rt, err := NewWithConfig(Config{
+		Resources:        []Resource{{ID: "api", URL: api.URL, HealthPath: "/healthz"}},
+		ProbeInterval:    20 * time.Millisecond,
+		SnapshotInterval: time.Second,
+		ProbeTimeout:     200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	serverSide, clientSide := net.Pipe()
+	defer serverSide.Close()
+	defer clientSide.Close()
+
+	serverConf := yamux.DefaultConfig()
+	serverConf.LogOutput = io.Discard
+	serverConf.StreamCloseTimeout = 5 * time.Minute
+	muxServer, err := yamux.Server(serverSide, serverConf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer muxServer.Close()
+
+	clientConf := yamux.DefaultConfig()
+	clientConf.LogOutput = io.Discard
+	clientConf.StreamCloseTimeout = 5 * time.Minute
+	muxClient, err := yamux.Client(clientSide, clientConf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer muxClient.Close()
+
+	firstReadStopped := make(chan struct{})
+	wrappedTunnel := &yamuxFirstControlWrapListener{
+		Listener:    muxServer,
+		readStopped: firstReadStopped,
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- rt.Serve(ctx, wrappedTunnel) }()
+
+	openControl := func() net.Conn {
+		t.Helper()
+		stream, err := muxClient.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if deadline, ok := ctx.Deadline(); ok {
+			_ = stream.SetDeadline(deadline)
+		}
+		if _, err := stream.Write([]byte{'M', 'T', 1, 2}); err != nil {
+			t.Fatal(err)
+		}
+		return stream
+	}
+
+	// 1. Open first control stream and intentionally leave the peer half OPEN (never Close until cleanup).
+	first := openControl()
+	t.Cleanup(func() { _ = first.Close() })
+	firstReader := bufio.NewReader(first)
+	line1, err := firstReader.ReadBytes('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	var initial healthReport
+	if err := json.Unmarshal(line1, &initial); err != nil {
+		t.Fatal(err)
+	}
+	if len(initial.Resources) != 1 || initial.Resources[0].Status != "ready" {
+		t.Fatalf("initial report = %+v, want api=ready", initial)
+	}
+
+	// 2. Flip API to 503 so the 2nd write on `first` fails. Do NOT close `first` on the peer side.
+	healthStatus.Store(http.StatusServiceUnavailable)
+	select {
+	case <-firstReadStopped:
+	case <-time.After(time.Second):
+		t.Fatal("first control stream reader blocked waiting for peer close on yamux")
+	}
+
+	// Wait for peer to observe Agent-side FIN (EOF) while still keeping peer's half open.
+	if _, err := firstReader.ReadBytes('\n'); err == nil {
+		t.Fatal("expected EOF on first control stream after Agent write failure")
+	}
+
+	// 3. Reopen replacement control stream on the SAME yamux tunnel (single attempt) while `first` is still unclosed by peer.
+	second := openControl()
+	defer second.Close()
+	secondReader := bufio.NewReader(second)
+	line2, err := secondReader.ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("reopened control stream failed: %v", err)
+	}
+	var recovered healthReport
+	if err := json.Unmarshal(line2, &recovered); err != nil {
+		t.Fatal(err)
+	}
+	if len(recovered.Resources) != 1 || recovered.Resources[0].Status != "not_ready" {
+		t.Fatalf("reopened stream initial report = %+v, want api=not_ready", recovered)
+	}
+
+	// 4. Flip API back to 200 and verify the reopened stream delivers `ready`.
+	healthStatus.Store(http.StatusOK)
+	for {
+		line3, err := secondReader.ReadBytes('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep healthReport
+		if err := json.Unmarshal(line3, &rep); err != nil {
+			t.Fatal(err)
+		}
+		if len(rep.Resources) == 1 && rep.Resources[0].Status == "ready" {
+			break
+		}
+	}
+
+	// 5. Close tunnel and confirm Serve exits promptly without hanging on `first`.
+	_ = muxServer.Close()
+	select {
+	case err := <-done:
+		if err != nil && !errors.Is(err, yamux.ErrSessionShutdown) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Serve hung waiting for unclosed control stream reader")
 	}
 }

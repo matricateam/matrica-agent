@@ -292,6 +292,9 @@ func (p *probes) report(ctx context.Context, conn net.Conn, releaseSlot func(), 
 		scanner := bufio.NewScanner(conn)
 		scanner.Buffer(make([]byte, 4096), maxControlLine)
 		for scanner.Scan() {
+			if streamCtx.Err() != nil {
+				return
+			}
 			line := bytes.TrimSpace(scanner.Bytes())
 			if len(line) == 0 {
 				continue
@@ -321,6 +324,8 @@ func (p *probes) report(ctx context.Context, conn net.Conn, releaseSlot func(), 
 		<-readDone
 	}()
 	defer func() {
+		cancel()
+		_ = conn.SetReadDeadline(time.Unix(1, 0))
 		if releaseSlot != nil {
 			releaseSlot()
 		}
