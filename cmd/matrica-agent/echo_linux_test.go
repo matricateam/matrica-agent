@@ -43,29 +43,32 @@ func TestPromptHidesTypedTokenOnTerminal(t *testing.T) {
 		t.Skip("terminal does not echo by default")
 	}
 
-	// Collect everything the terminal shows.
+	// Type as soon as the prompt is visible and collect everything displayed.
+	const label = "token: "
 	shown := make(chan string, 1)
 	go func() {
 		var buf bytes.Buffer
 		chunk := make([]byte, 256)
+		sent := false
 		for {
 			n, err := master.Read(chunk)
 			buf.Write(chunk[:n])
 			if err != nil {
 				break
 			}
+			if !sent && strings.Contains(buf.String(), label) {
+				sent = true
+				master.Write([]byte("enr_test_valid\n"))
+			}
 		}
 		shown <- buf.String()
 	}()
 
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		master.Write([]byte("enr_test_valid\n"))
-	}()
-	var stderr bytes.Buffer
-	got, err := prompt(context.Background(), slave, bufio.NewReader(slave), &stderr, "token: ")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	got, err := prompt(ctx, slave, bufio.NewReader(slave), slave, label)
 	if err != nil || got != "enr_test_valid" {
-		t.Fatalf("got %q %v", got, err)
+		t.Fatalf("prompt did not return the entered token: %v", err)
 	}
 	var after syscall.Termios
 	if err := termios(slave.Fd(), syscall.TCGETS, &after); err != nil || after.Lflag != before.Lflag {
@@ -73,7 +76,7 @@ func TestPromptHidesTypedTokenOnTerminal(t *testing.T) {
 	}
 	slave.Close() // the master read ends once no slave descriptor is open
 	if out := <-shown; strings.Contains(out, "enr_test_valid") {
-		t.Fatalf("terminal echoed the token: %q", out)
+		t.Fatal("terminal echoed the token")
 	}
 }
 
@@ -92,5 +95,25 @@ func TestPromptStopsOnCancel(t *testing.T) {
 	termios(slave.Fd(), syscall.TCGETS, &after)
 	if after.Lflag != before.Lflag {
 		t.Fatal("terminal mode not restored after cancel")
+	}
+}
+
+func TestPromptReadsTokenFromStdinPipe(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	const token = "enr_test_valid"
+	if _, err := writer.WriteString(token + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var stderr bytes.Buffer
+	got, err := prompt(ctx, reader, bufio.NewReader(reader), &stderr, "token: ")
+	if err != nil || got != token || strings.Contains(stderr.String(), token) {
+		t.Fatalf("prompt did not read the piped token privately: %v", err)
 	}
 }

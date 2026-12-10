@@ -50,7 +50,8 @@ func (r Record) String() string {
 // GoString keeps %#v from printing the secret.
 func (r Record) GoString() string { return "credstore.Record{" + r.String() + "}" }
 
-// Session returns the local connection model for this issuance.
+// Session creates the local connection model for this issuance. Keep the
+// returned handle across connection attempts so they share its denial state.
 func (r Record) Session() session.Credential { return session.NewCredential(r.ExpiresAt) }
 
 // Store reads and writes the credential file in Dir.

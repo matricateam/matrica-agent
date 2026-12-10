@@ -85,7 +85,8 @@ func TestRejectedJoinStoresNothing(t *testing.T) {
 }
 
 func TestSecondEnrollmentIsRefused(t *testing.T) {
-	svc := newService(t, &fakeAPI{})
+	api := &fakeAPI{}
+	svc := newService(t, api)
 	if _, err := svc.Join(context.Background(), "enr_test_valid"); err != nil {
 		t.Fatal(err)
 	}
@@ -94,6 +95,9 @@ func TestSecondEnrollmentIsRefused(t *testing.T) {
 	}
 	if _, err := svc.Approval(context.Background(), ModeHeadless, nil, nil); !errors.Is(err, ErrAlreadyEnrolled) {
 		t.Fatalf("got %v", err)
+	}
+	if api.calls != 1 {
+		t.Fatalf("made %d Control Plane requests, want one", api.calls)
 	}
 }
 

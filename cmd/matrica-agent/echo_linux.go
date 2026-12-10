@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"syscall"
 	"unsafe"
@@ -14,17 +15,20 @@ func termios(fd uintptr, req uintptr, t *syscall.Termios) error {
 }
 
 // disableEcho turns off terminal echo on f while a secret is typed or
-// pasted. It reports false when f is not a terminal, for example a pipe.
-func disableEcho(f *os.File) (restore func(), ok bool) {
+// pasted. It returns a nil restore function for non-terminal input.
+func disableEcho(f *os.File) (restore func(), err error) {
 	var old syscall.Termios
-	if termios(f.Fd(), syscall.TCGETS, &old) != nil {
-		return nil, false
+	if err := termios(f.Fd(), syscall.TCGETS, &old); err != nil {
+		if errors.Is(err, syscall.ENOTTY) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	quiet := old
-	quiet.Lflag &^= syscall.ECHO
+	quiet.Lflag &^= syscall.ECHO | syscall.ECHONL
 	quiet.Lflag |= syscall.ICANON | syscall.ISIG
-	if termios(f.Fd(), syscall.TCSETS, &quiet) != nil {
-		return nil, false
+	if err := termios(f.Fd(), syscall.TCSETS, &quiet); err != nil {
+		return nil, err
 	}
-	return func() { termios(f.Fd(), syscall.TCSETS, &old) }, true
+	return func() { termios(f.Fd(), syscall.TCSETS, &old) }, nil
 }

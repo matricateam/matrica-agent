@@ -148,15 +148,19 @@ func status(store *credstore.Store, stdout, stderr io.Writer, now time.Time) int
 // value is not shown while typed or pasted; a pipe is read as is. The read
 // stops when ctx is done, so Ctrl-C works and the terminal is restored.
 func prompt(ctx context.Context, stdin io.Reader, in *bufio.Reader, stderr io.Writer, label string) (string, error) {
-	fmt.Fprint(stderr, label)
 	if f, ok := stdin.(*os.File); ok {
-		if restore, ok := disableEcho(f); ok {
+		restore, err := disableEcho(f)
+		if err != nil {
+			return "", errors.New("آماده‌سازی ورودی امن توکن ممکن نشد")
+		}
+		if restore != nil {
 			defer func() {
 				restore()
 				fmt.Fprintln(stderr)
 			}()
 		}
 	}
+	fmt.Fprint(stderr, label)
 	type answer struct {
 		line string
 		err  error

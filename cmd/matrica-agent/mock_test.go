@@ -81,8 +81,8 @@ func cli(t *testing.T, ctx context.Context, base, dir string, stdin io.Reader, a
 	}
 	code := run(ctx, full, stdin, &out, &errOut, func() time.Time { return mockNow })
 	r := result{code, out.String(), errOut.String()}
-	if leak := rawValue.FindString(r.stdout + r.stderr); leak != "" {
-		t.Fatalf("%v printed a raw value: %s", args, leak)
+	if rawValue.MatchString(r.stdout + r.stderr) {
+		t.Fatalf("%v printed a raw credential or token", args)
 	}
 	return r
 }
@@ -135,6 +135,27 @@ func TestMockJoinWithToken(t *testing.T) {
 		if _, err := (&credstore.Store{Dir: fresh}).Load(); err != credstore.ErrNotFound {
 			t.Fatalf("%s: rejected join stored a credential", tc.token)
 		}
+	}
+
+	before, err := os.ReadFile(filepath.Join(dir, "credential.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, token string }{
+		{"consumed", "enr_test_valid"},
+		{"expired", "enr_test_expired"},
+		{"invalid", "enr_test_unknown"},
+	} {
+		t.Run("already enrolled/"+tc.name, func(t *testing.T) {
+			r := cli(t, ctx, base, dir, strings.NewReader(tc.token+"\n"), "enroll")
+			if r.code == 0 || !strings.Contains(r.stderr, "این دستگاه قبلاً ثبت شده است") {
+				t.Fatal("expected the already-enrolled message")
+			}
+			after, err := os.ReadFile(filepath.Join(dir, "credential.json"))
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatal("enrollment changed the stored credential")
+			}
+		})
 	}
 }
 
