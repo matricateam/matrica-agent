@@ -1,0 +1,24 @@
+name: matrica-agent
+
+services:
+  agent:
+    image: ${MATRICA_AGENT_IMAGE:?Set MATRICA_AGENT_IMAGE to a versioned Linux image}
+    command: ["run", "--resources", "/etc/matrica/resources.json"]
+    restart: "no"
+    environment:
+      MATRICA_CONTROL_URL: ${MATRICA_CONTROL_URL:-}
+      MATRICA_GATEWAY_URL: ${MATRICA_GATEWAY_URL:-}
+    volumes:
+      - agent-config:/var/lib/matrica
+      - type: bind
+        source: ${MATRICA_AGENT_RESOURCES_FILE:-./resources.json}
+        target: /etc/matrica/resources.json
+        read_only: true
+        bind:
+          create_host_path: false
+    network_mode: ${MATRICA_AGENT_NETWORK_MODE:-bridge}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  agent-config:

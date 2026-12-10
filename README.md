@@ -51,6 +51,58 @@ MATRICA_CONTRACTS_DIR=$PWD/matrica-control-contracts/contracts/v1 go test ./cmd/
 
 `run` اعتبار را از همان پوشهٔ `enroll` و `recover` می‌خواند. اگر هنگام ثبت `--config-dir` داده‌اید، همان پوشه را برای اجرا هم بدهید. نشانی HTTPS درگاه را می‌توانید از طریق `MATRICA_GATEWAY_URL` تنظیم کنید. برای اجرای Tunnel بدون Resource محلی، `--resources` را حذف کنید. پس از انقضا یا لغو اعتبار، `recover` و سپس `run` را اجرا کنید.
 
+## اجرای کانتینری روی میزبان لینوکسی Resource
+
+Agent با Docker Engine و Docker Compose v2 روی میزبان Resource اجرا می‌شود. تصویر هیچ پورتی منتشر نمی‌کند و برای ثبت یا بازیابی به Control Plane و برای اجرای Tunnel به میزبان اختصاصی HTTPS در Gateway وصل می‌شود. مسیر استقرار Agent خارج از Dokploy است. [راهنمای مشترک استقرار](https://github.com/matricateam/riton-hackathon-id-2026-preparing/blob/main/docs/deployment/docker-and-dokploy.md) · [matrica-infra#9](https://github.com/matricateam/matrica-infra/issues/9)
+
+### ساخت تصویر نسخه‌دار
+
+در checkout تمیز روی معماری میزبان دمو اجرا کنید. نمونه برای `linux/amd64` است و برای ARM64 مقدار را به `linux/arm64` تغییر دهید.
+
+```sh
+sha=$(git rev-parse HEAD)
+version="sha-$(git rev-parse --short=12 HEAD)"
+docker build --pull --no-cache --platform linux/amd64 \
+  --build-arg "GIT_SHA=$sha" --build-arg "APP_VERSION=$version" \
+  -t "matrica-agent:$version" .
+docker image inspect "matrica-agent:$version" \
+  --format '{{.Id}} {{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}'
+```
+
+اگر پراکسی ساخت به مرجع اعتماد داخلی نیاز دارد، گزینهٔ `--secret id=build_ca,src=/path/to/ca-bundle.pem` را به فرمان ساخت اضافه کنید. BuildKit این فایل را فقط هنگام دریافت ماژول‌ها در دسترس قرار می‌دهد.
+
+### ثبت، بازیابی و نگه‌داری اعتبار
+
+`cp .env.agent.example .env.agent` را اجرا کنید و `MATRICA_AGENT_IMAGE` را روی تگ ساخته‌شده یا Digest رجیستری بگذارید. `MATRICA_CONTROL_URL` مبدأ HTTPS کنترل‌پلین و `MATRICA_GATEWAY_URL` مبدأ HTTPS میزبان اختصاصی Agent در Gateway است. در `MATRICA_AGENT_RESOURCES_FILE` مسیر فایل JSON را مشخص کنید و فایل را پیش از اجرای Compose بسازید. برای ثبت اولیه بدون Resource، محتوای فایل می‌تواند `[]` باشد. فایل توسط UID کانتینر `10001` باید خواندنی باشد و فقط شامل شناسه، نشانی محلی و مسیر آمادگی Resource است.
+
+```sh
+docker compose --env-file .env.agent -f compose.agent.yaml run --rm -i agent enroll
+docker compose --env-file .env.agent -f compose.agent.yaml run --rm -i agent enroll --approval headless
+docker compose --env-file .env.agent -f compose.agent.yaml run --rm -i agent recover
+docker compose --env-file .env.agent -f compose.agent.yaml run --rm agent status
+```
+
+یکی از حالت‌های `enroll` را انتخاب کنید و توکن را در ترمینال تعاملی وارد کنید. برای بازیابی هنگام خالی بودن Volume، شناسهٔ همان Node را با `recover --node NODE_ID` بدهید. توکن‌ها را فقط از ورودی استاندارد وارد کنید و آن‌ها را در فایل env، آرگومان فرمان یا لاگ قرار ندهید.
+
+Volume با نام `matrica-agent_agent-config` روی `XDG_CONFIG_HOME=/var/lib/matrica` سوار می‌شود. Docker مالکیت مسیر آماده‌شده در تصویر را به Volume تازه منتقل می‌کند. Agent با UID/GID برابر `10001:10001` اجرا می‌شود و فایل `/var/lib/matrica/matrica-agent/credential.json` را با مجوز `0600` در پوشهٔ `0700` نگه می‌دارد. نام پروژه و Volume را در نسخه‌های بعدی ثابت نگه دارید و برای حفظ اعتبار در توقف و Rollback از `docker compose down` بدون `-v` استفاده کنید. اگر Volume از نسخهٔ دیگری بازیابی شده است، پیش از اجرا مالکیت و مجوزها را با همین مقادیر تطبیق دهید.
+
+### شبکه، اجرای مداوم و آمادگی
+
+در حالت پیش‌فرض `bridge`، Resource روی رابط قابل دسترس از پل Docker گوش می‌دهد و نشانی آن در فایل JSON مثلاً `http://host.docker.internal:8080` است. نگاشت `host-gateway` به رابط میزبان می‌رسد. دسترسی پورت Resource را با bind مناسب و قواعد میزبان به شبکهٔ موردنیاز محدود کنید.
+
+اگر Resource فقط روی loopback میزبان لینوکسی گوش می‌دهد و امکان bind روی رابط پل وجود ندارد، `MATRICA_AGENT_NETWORK_MODE=host` را در `.env.agent` قرار دهید و نشانی Resource را مثلاً `http://127.0.0.1:8080` بگذارید. این استثنا جداسازی شبکهٔ کانتینر از میزبان را حذف می‌کند و باید در شواهد استقرار ثبت شود. روی Docker Engine بدون root، حالت `host` تابع فضای شبکهٔ daemon است و دسترسی به loopback واقعی میزبان باید جداگانه تأیید شود.
+
+```sh
+docker compose --env-file .env.agent -f compose.agent.yaml up -d agent
+docker compose --env-file .env.agent -f compose.agent.yaml ps agent
+```
+
+فرمان Compose، `matrica-agent run --resources /etc/matrica/resources.json` را اجرا می‌کند. `run` برای قطع گذرای شبکه خودش دوباره تلاش می‌کند. سیاست `restart: "no"` اجازه می‌دهد رد قطعی اعتبار، انقضا یا جایگزینی نشست باعث تکرار خودکار درخواست نشود. پس از بازیابی یا راه‌اندازی مجدد میزبان، با `up -d agent` آن را دوباره اجرا کنید.
+
+`status` فقط وجود و اعتبار زمانی اعتبارنامهٔ محلی را بررسی می‌کند. Agent ورودی HTTP سلامت ندارد. برای آمادگی Resource، `health_path` را روی یک مسیر سبک تنظیم کنید. پاسخ `2xx` به‌عنوان `ready` از Tunnel به Gateway گزارش می‌شود و Resource بدون مسیر سنجش `unknown` است. برای بررسی عملی از همان فضای شبکه، می‌توانید در کانتینر `wget` را روی نشانی و مسیر واقعی Resource اجرا کنید. سپس با یک مسیر Preview مجاز در Gateway، پاسخ شناخته‌شدهٔ Resource را بگیرید تا برقراری Tunnel و عبور درخواست تأیید شود. [آزمون Gateway و Agent](https://github.com/matricateam/matrica-gateway/issues/13)
+
+برای بررسی پایداری، `status` را اجرا کنید و شناسهٔ Node را یادداشت کنید. سپس Agent را با `up -d --force-recreate agent` جایگزین کنید، دوباره `status` بگیرید و همان آزمون Gateway را تکرار کنید. شناسهٔ Node باید یکسان بماند و درخواست Gateway باید دوباره به Resource برسد. در Issue تنها SHA، تگ یا Digest تصویر، معماری، نتیجهٔ آزمون و وضعیت استقرار را ثبت کنید و اعتبارنامه و توکن Preview را از شواهد حذف کنید.
+
 ## نسخهٔ مرجع
 
 مستندات از [handoff در کامیت 42e671d](https://github.com/matricateam/riton-hackathon-id-2026-preparing/blob/42e671d908b529808274c6310fbdc4958d143c72/handoff/launch.md) منتقل شده‌اند. قرارداد HTTP/JSON و Fixtureهای اجرایی را [مخزن Control Plane](https://github.com/matricateam/matrica-control) در MAT-001 منتشر می‌کند. نسخهٔ handoff برای مرور طراحی و آماده‌سازی آزمون‌هاست. کلاینت Agent روی تگ `contracts/v1.0.0` پین شده است.
