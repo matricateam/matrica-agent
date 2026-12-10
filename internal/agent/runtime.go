@@ -45,9 +45,9 @@ var (
 )
 
 type Resource struct {
-	ID         string
-	URL        string
-	HealthPath string
+	ID         string `json:"id"`
+	URL        string `json:"url"`
+	HealthPath string `json:"health_path,omitempty"`
 }
 
 type CloseNotice struct {

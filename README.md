@@ -24,7 +24,7 @@ export MATRICA_CONTROL_URL=https://control.example.test
 
 ### آزمون با Mock قرارداد
 
-آزمون‌های `cmd/matrica-agent` با Mock رسمی تگ `contracts/v1.0.0` (کامیت `815851ac66a1d4a56a8a588ce8e6d5ab4a98ae56`) اجرا می‌شوند و بدون `MATRICA_CONTRACTS_DIR` رد می‌شوند.
+آزمون‌های ثبت و بازیابی در `cmd/matrica-agent` با Mock رسمی تگ `contracts/v1.0.0` (کامیت `815851ac66a1d4a56a8a588ce8e6d5ab4a98ae56`) اجرا می‌شوند و به `MATRICA_CONTRACTS_DIR` نیاز دارند.
 
 ```sh
 git clone --branch contracts/v1.0.0 https://github.com/matricateam/matrica-control.git matrica-control-contracts
@@ -34,6 +34,22 @@ MATRICA_CONTRACTS_DIR=$PWD/matrica-control-contracts/contracts/v1 go test ./cmd/
 - [جریان ثبت و بازیابی](docs/architecture/agent-enrollment.md) و [پروتکل و Fixtureهای نمونه](docs/architecture/agent-enrollment-protocol.md) رفتار مورد انتظار را توضیح می‌دهند.
 - [دامنهٔ دمو](docs/scope.md) و [پشتهٔ فنی](docs/architecture/technology-stack.md) ترتیب تحویل و مرز Agent و Gateway را مشخص می‌کنند.
 - [فرایند تیم](docs/development/process.md) و [راهنمای همکاری](AGENTS.md) برای برداشتن Issue و تحویل PR هستند.
+
+## اجرای Tunnel
+
+پس از ثبت دستگاه، شناسه و نشانی محلی هر Resource را در `resources.json` وارد کنید. شناسه باید با Resource تخصیص‌یافته در Gateway یکی باشد. `health_path` اختیاری است و وضعیت Resource بدون آن `unknown` گزارش می‌شود.
+
+```json
+[
+  {"id": "res_api_01", "url": "http://127.0.0.1:8080", "health_path": "/ready"}
+]
+```
+
+```sh
+./matrica-agent run --gateway https://agent.example.test --resources resources.json
+```
+
+`run` اعتبار را از همان پوشهٔ `enroll` و `recover` می‌خواند. اگر هنگام ثبت `--config-dir` داده‌اید، همان پوشه را برای اجرا هم بدهید. نشانی HTTPS درگاه را می‌توانید از طریق `MATRICA_GATEWAY_URL` تنظیم کنید. برای اجرای Tunnel بدون Resource محلی، `--resources` را حذف کنید. پس از انقضا یا لغو اعتبار، `recover` و سپس `run` را اجرا کنید.
 
 ## نسخهٔ مرجع
 
