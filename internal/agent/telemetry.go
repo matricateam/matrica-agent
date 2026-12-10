@@ -40,6 +40,7 @@ const (
 var (
 	v1IDPattern            = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 	errCredentialRejected  = errors.New("Gateway rejected the device credential")
+	ErrNodeAccessDenied    = errors.New("Gateway denied access for this device")
 	errInvalidOTLPResponse = errors.New("invalid OTLP Gateway response")
 )
 
@@ -298,11 +299,11 @@ func (t *telemetryTransport) stopped() bool {
 }
 
 func (t *telemetryTransport) stoppedError() error {
-	if t.revoked.Load() {
-		return errCredentialRejected
-	}
 	if cause := context.Cause(t.lifetime); cause != nil && cause != context.Canceled {
 		return cause
+	}
+	if t.revoked.Load() {
+		return errCredentialRejected
 	}
 	if !t.cred.Session.CanAttempt(t.now()) {
 		return errCredentialRejected
@@ -393,6 +394,14 @@ func (t *telemetryTransport) RoundTrip(req *http.Request) (*http.Response, error
 			t.revoked.Store(true)
 			t.stop(errCredentialRejected)
 			return nil, errCredentialRejected
+
+		case resp.StatusCode == http.StatusForbidden:
+			drainAndClose(resp.Body, maxOTLPResponseBytes)
+			attemptCancel()
+			t.cred.Session.Reject()
+			t.revoked.Store(true)
+			t.stop(ErrNodeAccessDenied)
+			return nil, ErrNodeAccessDenied
 
 		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable:
 			retryAfterHdr := resp.Header.Get("Retry-After")

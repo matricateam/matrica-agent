@@ -65,17 +65,37 @@ func runTunnel(ctx context.Context, args []string, stderr io.Writer, now func() 
 	if err == nil || errors.Is(ctx.Err(), context.Canceled) {
 		return 0
 	}
+	var notice *agent.TunnelClose
+	if errors.Is(err, agent.ErrNodeAccessDenied) || (errors.As(err, &notice) && isAccessDeniedReason(notice.Reason)) {
+		fmt.Fprintln(stderr, explainAccessDenied(notice))
+		return 1
+	}
 	if !credential.CanAttempt(now()) {
 		fmt.Fprintln(stderr, recoverMessage)
 		return 1
 	}
-	var notice *agent.TunnelClose
 	if errors.As(err, &notice) && notice.Reason == "session_replaced" {
 		fmt.Fprintln(stderr, "نشست جدید این دستگاه جایگزین نشست فعلی شد.")
 		return 0
 	}
 	fmt.Fprintln(stderr, "اجرای Tunnel متوقف شد.", err)
 	return 1
+}
+
+func isAccessDeniedReason(reason string) bool {
+	return reason == "node_disabled" || reason == "workspace_unbound"
+}
+
+func explainAccessDenied(notice *agent.TunnelClose) string {
+	if notice != nil {
+		switch notice.Reason {
+		case "node_disabled":
+			return "این دستگاه در داشبورد غیرفعال است. وضعیت دستگاه و دسترسی آن را بررسی کنید."
+		case "workspace_unbound":
+			return "این دستگاه به فضای کاری تخصیص ندارد. تخصیص فضای کاری و وضعیت دستگاه را در داشبورد بررسی کنید."
+		}
+	}
+	return "دسترسی این دستگاه رد شد. وضعیت فعال‌بودن دستگاه و تخصیص فضای کاری را در داشبورد بررسی کنید."
 }
 
 func loadResources(path string) ([]agent.Resource, error) {

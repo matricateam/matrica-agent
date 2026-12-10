@@ -953,6 +953,7 @@ func TestHTTPAndReadinessStayResponsiveWhileOTLPStalls(t *testing.T) {
 		arrivedOnce.Do(func() { close(otlpArrived) })
 		<-r.Context().Done()
 		otlpCanceled <- struct{}{}
+		panic(http.ErrAbortHandler)
 	}))
 	defer gateway.Close()
 

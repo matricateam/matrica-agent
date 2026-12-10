@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"math/rand/v2"
@@ -105,14 +106,24 @@ func runWithGatewayConfig(ctx context.Context, gateway string, credential Device
 			if errors.Is(err, errCredentialRejected) {
 				credential.Session.Reject()
 				tel.stop(errCredentialRejected)
+			} else if errors.Is(err, ErrNodeAccessDenied) {
+				credential.Session.Reject()
+				tel.stop(ErrNodeAccessDenied)
 			} else {
 				var notice *TunnelClose
 				if errors.As(err, &notice) && !notice.Retryable && isDefinitiveCredentialReason(notice.Reason) {
 					credential.Session.Reject()
-					tel.stop(errCredentialRejected)
+					if isAccessDeniedReason(notice.Reason) {
+						tel.stop(ErrNodeAccessDenied)
+					} else {
+						tel.stop(errCredentialRejected)
+					}
 				}
 			}
 			return err
+		}
+		if cause := context.Cause(loopCtx); cause != nil {
+			return cause
 		}
 		if !credential.Session.CanAttempt(time.Now()) {
 			return expired
@@ -163,7 +174,10 @@ func (rt *Runtime) connect(ctx context.Context, endpoint string, client *http.Cl
 			return 0, errCredentialRejected
 		case http.StatusForbidden:
 			credSession.Reject()
-			return 0, errors.New("Gateway denied the tunnel")
+			if reason := readForbiddenReason(response.Body); reason != "" {
+				return 0, &TunnelClose{Reason: reason}
+			}
+			return 0, ErrNodeAccessDenied
 		case http.StatusUpgradeRequired:
 			return 0, errors.New("Gateway denied the tunnel")
 		case http.StatusTooManyRequests, http.StatusServiceUnavailable:
@@ -245,3 +259,20 @@ func (t tunnelTransport) Read(p []byte) (int, error) {
 }
 
 func (t tunnelTransport) Close() error { return t.close() }
+
+func isAccessDeniedReason(reason string) bool {
+	return reason == "node_disabled" || reason == "workspace_unbound"
+}
+
+func readForbiddenReason(body io.Reader) string {
+	if body == nil {
+		return ""
+	}
+	var payload struct {
+		Code string `json:"code"`
+	}
+	if json.NewDecoder(io.LimitReader(body, 4096)).Decode(&payload) == nil && isAccessDeniedReason(payload.Code) {
+		return payload.Code
+	}
+	return ""
+}

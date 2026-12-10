@@ -329,4 +329,65 @@ func TestGatewayCloseCodesAndReconnect(t *testing.T) {
 			t.Fatalf("429 Retry-After elapsed = %v, want >= 900ms", wait)
 		}
 	})
+
+	t.Run("403_forbidden_preserves_reason_and_stops_reconnect_and_otlp", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			body       string
+			wantReason string
+			wantPlain  bool
+		}{
+			{name: "node_disabled", body: `{"code":"node_disabled","retryable":false}`, wantReason: "node_disabled"},
+			{name: "workspace_unbound", body: `{"code":"workspace_unbound","retryable":false}`, wantReason: "workspace_unbound"},
+			{name: "plain_403", body: `forbidden`, wantPlain: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+
+				var (
+					tunnelAttempts atomic.Int32
+					otlpHits       atomic.Int32
+				)
+				gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/_matrica/agent/v1/tunnel":
+						tunnelAttempts.Add(1)
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = io.WriteString(w, tc.body)
+					case "/otlp/v1/traces", "/otlp/v1/metrics":
+						otlpHits.Add(1)
+						w.WriteHeader(http.StatusForbidden)
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer gateway.Close()
+
+				err := runWithGatewayConfig(ctx, gateway.URL, DeviceCredential{
+					ID: "fixture-device", Secret: "fixture-secret", ExpiresAt: time.Now().Add(time.Minute),
+				}, Config{
+					ProbeInterval: 50 * time.Millisecond, SnapshotInterval: time.Second,
+				}, gateway.Client().Transport.(*http.Transport).Clone())
+
+				if tc.wantPlain {
+					if !errors.Is(err, ErrNodeAccessDenied) {
+						t.Fatalf("err = %v, want ErrNodeAccessDenied", err)
+					}
+				} else {
+					var notice *TunnelClose
+					if !errors.As(err, &notice) || notice.Reason != tc.wantReason || notice.Retryable {
+						t.Fatalf("err = %v, want *TunnelClose(%s)", err, tc.wantReason)
+					}
+				}
+				if got := tunnelAttempts.Load(); got != 1 {
+					t.Fatalf("tunnel attempts = %d, want 1", got)
+				}
+				if got := otlpHits.Load(); got != 0 {
+					t.Fatalf("OTLP requests after 403 handshake = %d, want 0", got)
+				}
+			})
+		}
+	})
 }
