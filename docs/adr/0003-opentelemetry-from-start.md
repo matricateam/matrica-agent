@@ -16,7 +16,7 @@
 
 ## استقرار دمو
 
-Collector، Prometheus، Tempo و Grafana در پشتهٔ جدا روی Coolify اجرا می‌شوند. سرویس‌های اصلی مستقل بالا می‌آیند. Logهای ساخت‌یافته در خروجی فرایند یا Container می‌مانند و Loki در صورت نیاز تیم به جست‌وجوی متمرکز بررسی می‌شود. تیم Trace و Metrics اتصال را در Grafana می‌بیند. [طرح Observability](https://github.com/matricateam/riton-hackathon-id-2026-preparing/blob/7cada3484e5fb5d09d11fd8bd2c6966d807a9f46/docs/architecture/observability.md) · [OpenTelemetry برای Go](https://opentelemetry.io/docs/languages/go/)
+Collector، Prometheus، Tempo و Grafana در پشتهٔ جدا روی Coolify اجرا می‌شوند. سرویس‌های اصلی مستقل بالا می‌آیند. Logهای ساخت‌یافته در خروجی فرایند یا Container می‌مانند و Loki در صورت نیاز تیم به جست‌وجوی متمرکز بررسی می‌شود. تیم Trace و Metrics اتصال را در Grafana می‌بیند. [طرح Observability](https://github.com/matricateam/riton-hackathon-id-2026-preparing/blob/42e671d908b529808274c6310fbdc4958d143c72/docs/architecture/observability.md) · [OpenTelemetry برای Go](https://opentelemetry.io/docs/languages/go/)
 
 ## شاهد پذیرش
 
