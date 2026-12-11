@@ -155,6 +155,7 @@ func (p *probes) reportV2(ctx context.Context, conn net.Conn, releaseSlot func()
 		lastAt      = map[string]time.Time{}
 		lastStatus  = map[string]string{}
 	)
+	defer p.setAssignments(false, nil)
 	write := func(r readinessReport) bool {
 		line, err := json.Marshal(r)
 		if err != nil || len(line)+1 > maxControlLine {
@@ -183,14 +184,14 @@ func (p *probes) reportV2(ctx context.Context, conn net.Conn, releaseSlot func()
 				if !ok || h.ObservedAt == nil || (h.Status != "ready" && h.Status != "not_ready") {
 					continue
 				}
+				if h.AssignmentRevision != a.revision {
+					continue
+				}
 				at := h.ObservedAt.UTC().Truncate(time.Second)
-				if at.Before(a.adoptedAt.Truncate(time.Second)) || !at.After(lastAt[h.ID]) {
+				if !at.After(lastAt[h.ID]) {
 					continue
 				}
 				if cur, ok := pending[h.ID]; ok && !at.After(cur.sampledAt) {
-					continue
-				}
-				if lastStatus[h.ID] == h.Status && at.Sub(lastAt[h.ID]) < readinessSampleInterval {
 					continue
 				}
 				pending[h.ID] = &pendingSample{
@@ -198,7 +199,7 @@ func (p *probes) reportV2(ctx context.Context, conn net.Conn, releaseSlot func()
 					nextSend:  now,
 					report: readinessReport{
 						Kind: kindReadinessReport, EventID: newEventID(), ResourceID: h.ID,
-						AssignmentRevision: a.revision, SampledAt: at.Format(time.RFC3339), Status: h.Status,
+						AssignmentRevision: h.AssignmentRevision, SampledAt: at.Format(time.RFC3339), Status: h.Status,
 					},
 				}
 			}
@@ -269,7 +270,12 @@ func (p *probes) reportV2(ctx context.Context, conn net.Conn, releaseSlot func()
 						delete(lastStatus, id)
 					}
 				}
+				revMap := make(map[string]string, len(next))
+				for id, a := range next {
+					revMap[id] = a.revision
+				}
 				assignments, synced = next, true
+				p.setAssignments(true, revMap)
 			case kindReadinessResult:
 				for id, s := range pending {
 					if s.report.EventID != msg.EventID {

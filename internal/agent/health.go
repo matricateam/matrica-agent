@@ -19,11 +19,12 @@ import (
 const maxControlLine = 64 << 10
 
 type health struct {
-	ID         string     `json:"resource_id"`
-	Status     string     `json:"status"`
-	ObservedAt *time.Time `json:"observed_at,omitempty"`
-	Latency    *int64     `json:"latency_ms,omitempty"`
-	Reason     string     `json:"reason,omitempty"`
+	ID                 string     `json:"resource_id"`
+	Status             string     `json:"status"`
+	ObservedAt         *time.Time `json:"observed_at,omitempty"`
+	Latency            *int64     `json:"latency_ms,omitempty"`
+	Reason             string     `json:"reason,omitempty"`
+	AssignmentRevision string     `json:"-"`
 }
 
 type healthReport struct {
@@ -60,6 +61,10 @@ type probes struct {
 	// v2 selects the resource.readiness.v1 control protocol negotiated for
 	// this tunnel session. It is fixed for the lifetime of the session.
 	v2 bool
+
+	synced      bool
+	assignments map[string]string
+	assignCh    chan struct{}
 }
 
 func validateReportCapacity(resources []resource) error {
@@ -93,6 +98,7 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 		snapshotInterval: rt.snapshotInterval,
 		now:              rt.now,
 		v2:               rt.readinessV2.Load(),
+		assignCh:         make(chan struct{}),
 	}
 	go func() {
 		defer close(p.done)
@@ -111,11 +117,29 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 				lastVersion = table.version
 			}
 
+			var assignCh <-chan struct{}
+			var activeAssignments map[string]string
+			if p.v2 {
+				var synced bool
+				synced, activeAssignments, assignCh = p.assignmentSnapshot()
+				if !synced || len(activeAssignments) == 0 {
+					select {
+					case <-ctx.Done():
+						return
+					case <-cfgCh:
+					case <-assignCh:
+					}
+					continue
+				}
+			}
+
 			roundCtx, roundCancel := context.WithTimeout(ctx, rt.probeRoundTimeout)
 			doneRound := make(chan struct{})
 			go func() {
 				select {
 				case <-cfgCh:
+					roundCancel()
+				case <-assignCh:
 					roundCancel()
 				case <-doneRound:
 				case <-ctx.Done():
@@ -130,8 +154,16 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 			aborted := false
 
 			for i, entry := range table.resources {
+				var assignRev string
+				if p.v2 {
+					var ok bool
+					assignRev, ok = activeAssignments[entry.id]
+					if !ok {
+						continue
+					}
+				}
 				if entry.probeURL == "" {
-					results[i] = health{ID: entry.id, Status: "unknown"}
+					results[i] = health{ID: entry.id, Status: "unknown", AssignmentRevision: assignRev}
 					continue
 				}
 				select {
@@ -141,8 +173,16 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 				}
 				if aborted {
 					for j := i; j < len(table.resources); j++ {
+						var jRev string
+						if p.v2 {
+							var ok bool
+							jRev, ok = activeAssignments[table.resources[j].id]
+							if !ok {
+								continue
+							}
+						}
 						if table.resources[j].probeURL == "" {
-							results[j] = health{ID: table.resources[j].id, Status: "unknown"}
+							results[j] = health{ID: table.resources[j].id, Status: "unknown", AssignmentRevision: jRev}
 						} else {
 							unfinished[j] = true
 						}
@@ -150,16 +190,17 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 					break
 				}
 				pending.Add(1)
-				go func(idx int, res resource) {
+				go func(idx int, res resource, rev string) {
 					defer pending.Done()
 					defer func() { <-sem }()
 					h, ok := rt.probeHTTP(ctx, roundCtx, res)
 					if ok {
+						h.AssignmentRevision = rev
 						results[idx] = h
 					} else {
 						unfinished[idx] = true
 					}
-				}(i, entry)
+				}(i, entry, assignRev)
 			}
 			pending.Wait()
 			close(doneRound)
@@ -269,7 +310,7 @@ func (p *probes) update(report healthReport, configVersion uint64) {
 	if configVersion == p.configVersion && !p.latest.ObservedAt.IsZero() && report.ObservedAt.Before(p.latest.ObservedAt) {
 		return
 	}
-	changed := p.latest.Type == "" || configVersion != p.configVersion || len(p.latest.Resources) != len(report.Resources)
+	changed := p.v2 || p.latest.Type == "" || configVersion != p.configVersion || len(p.latest.Resources) != len(report.Resources)
 	if !changed {
 		for i, previous := range p.latest.Resources {
 			if previous.ID != report.Resources[i].ID || previous.Status != report.Resources[i].Status {
@@ -285,6 +326,21 @@ func (p *probes) update(report healthReport, configVersion uint64) {
 		close(p.changed)
 		p.changed = make(chan struct{})
 	}
+}
+
+func (p *probes) setAssignments(synced bool, next map[string]string) {
+	p.mu.Lock()
+	p.synced = synced
+	p.assignments = next
+	close(p.assignCh)
+	p.assignCh = make(chan struct{})
+	p.mu.Unlock()
+}
+
+func (p *probes) assignmentSnapshot() (bool, map[string]string, <-chan struct{}) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.synced, p.assignments, p.assignCh
 }
 
 func (p *probes) report(ctx context.Context, conn net.Conn, releaseSlot func(), onNotice func(CloseNotice)) {

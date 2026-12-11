@@ -42,8 +42,10 @@ func TestReadinessV2LifecycleAndRetry(t *testing.T) {
 	defer cancel()
 
 	var healthStatus atomic.Int32
+	var probeCount atomic.Int32
 	healthStatus.Store(http.StatusOK)
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probeCount.Add(1)
 		w.WriteHeader(int(healthStatus.Load()))
 	}))
 	defer api.Close()
@@ -85,11 +87,14 @@ func TestReadinessV2LifecycleAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Before assignments arrive, agent must not send any readiness report.
+	// Before assignments arrive, agent must not probe locally or send any readiness report.
 	_ = ctrl.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
 	reader := bufio.NewReader(ctrl)
 	if line, err := reader.ReadString('\n'); err == nil {
 		t.Fatalf("unexpected report before assignments: %s", line)
+	}
+	if got := probeCount.Load(); got != 0 {
+		t.Fatalf("unexpected local probes before assignments: got %d, want 0", got)
 	}
 	_ = ctrl.SetReadDeadline(deadline)
 
@@ -137,6 +142,106 @@ func TestReadinessV2LifecycleAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	healthStatus.Store(http.StatusServiceUnavailable)
+	nowUnix.Add(1)
+	for {
+		rep2 := readReport()
+		if rep2.AssignmentRevision == "ra_18" && rep2.Status == "not_ready" {
+			if _, err := ctrl.Write([]byte(`{"kind":"resource.readiness.result.v1","event_id":"` + rep2.EventID + `","outcome":"accepted"}` + "\n")); err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+	}
+
+	cancel()
+	<-done
+}
+
+func TestReadinessV2TargetChangeWithDelayedConfig(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	api1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer api1.Close()
+
+	api2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer api2.Close()
+
+	var nowUnix atomic.Int64
+	nowUnix.Store(time.Date(2026, 12, 10, 9, 0, 15, 0, time.UTC).Unix())
+
+	rt, err := NewWithConfig(Config{
+		Resources: []Resource{
+			{ID: "res_api_01", URL: api1.URL, HealthPath: "/healthz"},
+		},
+		ProbeInterval:     20 * time.Millisecond,
+		SnapshotInterval:  time.Second,
+		ProbeTimeout:      200 * time.Millisecond,
+		ProbeRoundTimeout: 400 * time.Millisecond,
+		Now:               func() time.Time { return time.Unix(nowUnix.Load(), 0).UTC() },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.readinessV2.Store(true)
+
+	tunnel, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tunnel.Close()
+	done := make(chan error, 1)
+	go func() { done <- rt.Serve(ctx, tunnel) }()
+
+	ctrl, err := (&net.Dialer{}).DialContext(ctx, "tcp", tunnel.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.Close()
+	deadline, _ := ctx.Deadline()
+	_ = ctrl.SetDeadline(deadline)
+	if _, err := ctrl.Write([]byte{'M', 'T', 1, 2}); err != nil {
+		t.Fatal(err)
+	}
+
+	reader := bufio.NewReader(ctrl)
+	readReport := func() readinessReport {
+		t.Helper()
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read report: %v", err)
+		}
+		var rep readinessReport
+		if err := json.Unmarshal([]byte(line), &rep); err != nil {
+			t.Fatalf("unmarshal report %q: %v", line, err)
+		}
+		return rep
+	}
+
+	// Assign ra_17 -> api1 (200 OK).
+	if _, err := ctrl.Write([]byte(`{"kind":"resource.readiness.assignments.v1","assignments":[{"resource_id":"res_api_01","assignment_revision":"ra_17"}]}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	rep1 := readReport()
+	if rep1.AssignmentRevision != "ra_17" || rep1.Status != "ready" {
+		t.Fatalf("unexpected ra_17 report: %+v", rep1)
+	}
+	if _, err := ctrl.Write([]byte(`{"kind":"resource.readiness.result.v1","event_id":"` + rep1.EventID + `","outcome":"accepted"}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Update assignment to ra_18, then update local config to api2 (503) after a short delay.
+	if _, err := ctrl.Write([]byte(`{"kind":"resource.readiness.assignments.v1","assignments":[{"resource_id":"res_api_01","assignment_revision":"ra_18"}]}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if err := rt.UpdateResources([]Resource{{ID: "res_api_01", URL: api2.URL, HealthPath: "/healthz"}}); err != nil {
+		t.Fatal(err)
+	}
 	nowUnix.Add(1)
 	for {
 		rep2 := readReport()
