@@ -21,6 +21,7 @@ const maxControlLine = 64 << 10
 type health struct {
 	ID                 string     `json:"resource_id"`
 	Status             string     `json:"status"`
+	DisplayURL         string     `json:"display_url,omitempty"`
 	ObservedAt         *time.Time `json:"observed_at,omitempty"`
 	Latency            *int64     `json:"latency_ms,omitempty"`
 	Reason             string     `json:"reason,omitempty"`
@@ -28,9 +29,10 @@ type health struct {
 }
 
 type healthReport struct {
-	Type       string    `json:"type"`
-	Resources  []health  `json:"resources"`
-	ObservedAt time.Time `json:"observed_at"`
+	Type       string          `json:"type"`
+	Device     *DeviceMetadata `json:"device,omitempty"`
+	Resources  []health        `json:"resources"`
+	ObservedAt time.Time       `json:"observed_at"`
 }
 
 // TunnelClose is a Gateway control notice for the authenticated session.
@@ -74,11 +76,12 @@ type probeAssignment struct {
 	membership uint64
 }
 
-func validateReportCapacity(resources []resource) error {
+func validateReportCapacity(resources []resource, device *DeviceMetadata) error {
 	maxTime := time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC)
 	maxLatency := int64(math.MaxInt64)
 	worst := healthReport{
 		Type:       "resource_health",
+		Device:     device,
 		Resources:  make([]health, len(resources)),
 		ObservedAt: maxTime,
 	}
@@ -86,6 +89,7 @@ func validateReportCapacity(resources []resource) error {
 		worst.Resources[i] = health{
 			ID:         entry.id,
 			Status:     "not_ready",
+			DisplayURL: entry.displayURL,
 			ObservedAt: &maxTime,
 			Latency:    &maxLatency,
 			Reason:     "connection_refused",
@@ -317,6 +321,9 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 				} else if results[i].ObservedAt != nil {
 					lastByID[entry.id] = results[i]
 				}
+				if results[i].ID != "" {
+					results[i].DisplayURL = entry.displayURL
+				}
 				if results[i].ObservedAt != nil && (oldest.IsZero() || results[i].ObservedAt.Before(oldest)) {
 					oldest = *results[i].ObservedAt
 				}
@@ -327,6 +334,7 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 
 			p.update(healthReport{
 				Type:       "resource_health",
+				Device:     rt.reportDevice(),
 				Resources:  results,
 				ObservedAt: oldest,
 			}, table.version)

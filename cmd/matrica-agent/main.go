@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -23,6 +24,21 @@ import (
 	"github.com/matricateam/matrica-agent/internal/credstore"
 	"github.com/matricateam/matrica-agent/internal/enroll"
 )
+
+// version is overridden at build time with -ldflags "-X main.version=...".
+var version = "dev"
+
+func agentVersion() string {
+	if v := strings.TrimSpace(version); v != "" && v != "dev" {
+		return v
+	}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		if v := strings.TrimSpace(info.Main.Version); v != "" && v != "(devel)" {
+			return v
+		}
+	}
+	return "dev"
+}
 
 const usage = `استفاده:
   matrica-agent enroll [--approval headless|manual] [--hostname NAME] [--control URL] [--config-dir DIR]
@@ -88,7 +104,16 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	if *hostname == "" {
 		*hostname, _ = os.Hostname()
 	}
-	svc := &enroll.Service{API: client, Store: store, Device: control.Device{Hostname: *hostname, OS: runtime.GOOS}}
+	svc := &enroll.Service{
+		API:   client,
+		Store: store,
+		Device: control.Device{
+			Hostname:     *hostname,
+			OS:           runtime.GOOS,
+			Arch:         runtime.GOARCH,
+			AgentVersion: agentVersion(),
+		},
+	}
 
 	var rec credstore.Record
 	switch {

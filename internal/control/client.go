@@ -32,8 +32,10 @@ const (
 // Device is display information only. The Control Plane never derives node
 // identity from it.
 type Device struct {
-	Hostname string `json:"hostname"`
-	OS       string `json:"os"`
+	Hostname     string `json:"hostname"`
+	OS           string `json:"os"`
+	Arch         string `json:"arch,omitempty"`
+	AgentVersion string `json:"agent_version,omitempty"`
 }
 
 // Credential is the device credential issued by Join, Claim or Recover.

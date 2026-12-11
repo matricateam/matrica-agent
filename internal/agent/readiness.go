@@ -61,6 +61,7 @@ type readinessReport struct {
 	AssignmentRevision string `json:"assignment_revision"`
 	SampledAt          string `json:"sampled_at"`
 	Status             string `json:"status"`
+	DisplayURL         string `json:"display_url,omitempty"`
 }
 
 type readinessInbound struct {
@@ -200,6 +201,7 @@ func (p *probes) reportV2(ctx context.Context, conn net.Conn, releaseSlot func()
 					report: readinessReport{
 						Kind: kindReadinessReport, EventID: newEventID(), ResourceID: h.ID,
 						AssignmentRevision: h.AssignmentRevision, SampledAt: at.Format(time.RFC3339), Status: h.Status,
+						DisplayURL: h.DisplayURL,
 					},
 				}
 			}

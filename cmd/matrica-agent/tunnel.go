@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"time"
 
 	"github.com/matricateam/matrica-agent/internal/agent"
@@ -80,9 +81,21 @@ func runTunnel(ctx context.Context, args []string, stderr io.Writer, now func() 
 		fmt.Fprintln(stderr, recoverMessage)
 		return 1
 	}
+	hostname, _ := os.Hostname()
 	err = agent.RunWithConfig(ctx, *gateway, agent.DeviceCredential{
 		ID: record.CredentialID, Secret: record.Secret, ExpiresAt: record.ExpiresAt, Session: &credential,
-	}, agent.Config{Resources: resources, GatewayTLS: gatewayTLS, CollectorURL: collectorURL, CollectorTLS: collectorTLS})
+	}, agent.Config{
+		Resources:    resources,
+		GatewayTLS:   gatewayTLS,
+		CollectorURL: collectorURL,
+		CollectorTLS: collectorTLS,
+		Device: agent.DeviceMetadata{
+			Hostname:     hostname,
+			OS:           runtime.GOOS,
+			Arch:         runtime.GOARCH,
+			AgentVersion: agentVersion(),
+		},
+	})
 	if err == nil || errors.Is(ctx.Err(), context.Canceled) {
 		return 0
 	}
