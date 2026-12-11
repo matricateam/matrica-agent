@@ -111,6 +111,7 @@ type Runtime struct {
 	onCloseNotice       func(CloseNotice)
 	allowedTraceState   map[string]struct{}
 	probeInterval       time.Duration
+	probeIntervalCustom bool
 	snapshotInterval    time.Duration
 	probeTimeout        time.Duration
 	probeRoundTimeout   time.Duration
@@ -146,7 +147,8 @@ func NewWithConfig(cfg Config) (*Runtime, error) {
 	}
 
 	probeInterval := cfg.ProbeInterval
-	if probeInterval <= 0 {
+	probeIntervalCustom := probeInterval > 0
+	if !probeIntervalCustom {
 		probeInterval = defaultProbeInterval
 	}
 	snapshotInterval := cfg.SnapshotInterval
@@ -196,6 +198,7 @@ func NewWithConfig(cfg Config) (*Runtime, error) {
 		onCloseNotice:       cfg.OnCloseNotice,
 		allowedTraceState:   allowedKeys,
 		probeInterval:       probeInterval,
+		probeIntervalCustom: probeIntervalCustom,
 		snapshotInterval:    snapshotInterval,
 		probeTimeout:        probeTimeout,
 		probeRoundTimeout:   probeRoundTimeout,

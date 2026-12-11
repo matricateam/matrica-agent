@@ -91,6 +91,13 @@ func validateReportCapacity(resources []resource) error {
 	return nil
 }
 
+func (rt *Runtime) effectiveProbeInterval(v2 bool) time.Duration {
+	if v2 && !rt.probeIntervalCustom {
+		return readinessSampleInterval
+	}
+	return rt.probeInterval
+}
+
 func (rt *Runtime) startProbes(ctx context.Context) *probes {
 	p := &probes{
 		changed:          make(chan struct{}),
@@ -102,11 +109,16 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 	}
 	go func() {
 		defer close(p.done)
-		ticker := time.NewTicker(rt.probeInterval)
+		ticker := time.NewTicker(rt.effectiveProbeInterval(p.v2))
 		defer ticker.Stop()
 
+		type revisionBinding struct {
+			revision     string
+			tableVersion uint64
+		}
 		var lastVersion uint64
 		lastByID := make(map[string]health)
+		boundByID := make(map[string]revisionBinding)
 		for {
 			if ctx.Err() != nil {
 				return
@@ -153,14 +165,32 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 			var pending sync.WaitGroup
 			aborted := false
 
-			for i, entry := range table.resources {
-				var assignRev string
-				if p.v2 {
-					var ok bool
-					assignRev, ok = activeAssignments[entry.id]
-					if !ok {
-						continue
+			eligibleRev := func(resID string) (string, bool) {
+				if !p.v2 {
+					return "", true
+				}
+				assignRev, ok := activeAssignments[resID]
+				if !ok {
+					return "", false
+				}
+				if prev, exists := boundByID[resID]; exists {
+					if prev.revision != assignRev {
+						if prev.tableVersion == table.version {
+							// Assignment revision changed before local config updated; wait for matching config.
+							return "", false
+						}
+						boundByID[resID] = revisionBinding{revision: assignRev, tableVersion: table.version}
 					}
+				} else {
+					boundByID[resID] = revisionBinding{revision: assignRev, tableVersion: table.version}
+				}
+				return assignRev, true
+			}
+
+			for i, entry := range table.resources {
+				assignRev, ok := eligibleRev(entry.id)
+				if !ok {
+					continue
 				}
 				if entry.probeURL == "" {
 					results[i] = health{ID: entry.id, Status: "unknown", AssignmentRevision: assignRev}
@@ -173,13 +203,9 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 				}
 				if aborted {
 					for j := i; j < len(table.resources); j++ {
-						var jRev string
-						if p.v2 {
-							var ok bool
-							jRev, ok = activeAssignments[table.resources[j].id]
-							if !ok {
-								continue
-							}
+						jRev, jOK := eligibleRev(table.resources[j].id)
+						if !jOK {
+							continue
 						}
 						if table.resources[j].probeURL == "" {
 							results[j] = health{ID: table.resources[j].id, Status: "unknown", AssignmentRevision: jRev}
@@ -242,6 +268,7 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 			case <-ctx.Done():
 				return
 			case <-cfgCh:
+			case <-assignCh:
 			case <-ticker.C:
 			}
 		}

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -142,6 +143,9 @@ func TestReadinessV2LifecycleAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	healthStatus.Store(http.StatusServiceUnavailable)
+	if err := rt.UpdateResources([]Resource{{ID: "res_api_01", URL: api.URL, HealthPath: "/healthz"}}); err != nil {
+		t.Fatal(err)
+	}
 	nowUnix.Add(1)
 	for {
 		rep2 := readReport()
@@ -161,7 +165,9 @@ func TestReadinessV2TargetChangeWithDelayedConfig(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	var api1Hits atomic.Int32
 	api1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		api1Hits.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer api1.Close()
@@ -234,25 +240,114 @@ func TestReadinessV2TargetChangeWithDelayedConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Update assignment to ra_18, then update local config to api2 (503) after a short delay.
+	// Update assignment to ra_18 BEFORE local config updates to api2.
+	// Neither old-target probes nor ra_18 reports may occur until UpdateResources runs.
 	if _, err := ctrl.Write([]byte(`{"kind":"resource.readiness.assignments.v1","assignments":[{"resource_id":"res_api_01","assignment_revision":"ra_18"}]}` + "\n")); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(30 * time.Millisecond)
+	time.Sleep(25 * time.Millisecond)
+	hitsBeforeWait := api1Hits.Load()
+	_ = ctrl.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+	if line, err := reader.ReadString('\n'); err == nil {
+		t.Fatalf("unexpected report before local config updated for ra_18: %q", line)
+	}
+	if api1Hits.Load() != hitsBeforeWait {
+		t.Fatalf("old target api1 was probed while ra_18 awaited local config: before=%d after=%d", hitsBeforeWait, api1Hits.Load())
+	}
+	_ = ctrl.SetDeadline(deadline)
+
 	if err := rt.UpdateResources([]Resource{{ID: "res_api_01", URL: api2.URL, HealthPath: "/healthz"}}); err != nil {
 		t.Fatal(err)
 	}
 	nowUnix.Add(1)
-	for {
-		rep2 := readReport()
-		if rep2.AssignmentRevision == "ra_18" && rep2.Status == "not_ready" {
-			if _, err := ctrl.Write([]byte(`{"kind":"resource.readiness.result.v1","event_id":"` + rep2.EventID + `","outcome":"accepted"}` + "\n")); err != nil {
-				t.Fatal(err)
-			}
-			break
-		}
+	rep2 := readReport()
+	if rep2.AssignmentRevision != "ra_18" || rep2.Status != "not_ready" {
+		t.Fatalf("expected first report after config update to be ra_18 not_ready, got: %+v", rep2)
+	}
+	if _, err := ctrl.Write([]byte(`{"kind":"resource.readiness.result.v1","event_id":"` + rep2.EventID + `","outcome":"accepted"}` + "\n")); err != nil {
+		t.Fatal(err)
 	}
 
 	cancel()
 	<-done
+}
+
+func TestReadinessV2ProbeInterval(t *testing.T) {
+	// Default intervals: v1 stays 5s, v2 defaults to 15s.
+	rtDefault, err := NewWithConfig(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rtDefault.effectiveProbeInterval(false); got != defaultProbeInterval {
+		t.Fatalf("v1 default probe interval = %v, want %v", got, defaultProbeInterval)
+	}
+	if got := rtDefault.effectiveProbeInterval(true); got != 15*time.Second {
+		t.Fatalf("v2 default probe interval = %v, want 15s", got)
+	}
+
+	// Verify actual periodic HTTP probe spacing in v2.
+	var mu sync.Mutex
+	var hitTimes []time.Time
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hitTimes = append(hitTimes, time.Now())
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer api.Close()
+
+	const wantInterval = 70 * time.Millisecond
+	rt, err := NewWithConfig(Config{
+		Resources:     []Resource{{ID: "res_api_01", URL: api.URL, HealthPath: "/healthz"}},
+		ProbeInterval: wantInterval,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.readinessV2.Store(true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	tunnel, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tunnel.Close()
+	done := make(chan error, 1)
+	go func() { done <- rt.Serve(ctx, tunnel) }()
+
+	ctrl, err := (&net.Dialer{}).DialContext(ctx, "tcp", tunnel.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.Close()
+	if _, err := ctrl.Write([]byte{'M', 'T', 1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ctrl.Write([]byte(`{"kind":"resource.readiness.assignments.v1","assignments":[{"resource_id":"res_api_01","assignment_revision":"ra_1"}]}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(hitTimes)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(hitTimes) < 2 {
+		t.Fatalf("expected at least 2 probes, got %d", len(hitTimes))
+	}
+	delta := hitTimes[1].Sub(hitTimes[0])
+	if delta < wantInterval-15*time.Millisecond {
+		t.Fatalf("probe interval too short: %v (want >= %v)", delta, wantInterval-15*time.Millisecond)
+	}
 }
