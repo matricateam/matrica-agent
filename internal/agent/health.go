@@ -109,23 +109,32 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 	}
 	go func() {
 		defer close(p.done)
-		ticker := time.NewTicker(rt.effectiveProbeInterval(p.v2))
+		probeInterval := rt.effectiveProbeInterval(p.v2)
+		ticker := time.NewTicker(probeInterval)
 		defer ticker.Stop()
 
 		type revisionBinding struct {
-			revision     string
-			tableVersion uint64
+			revision string
+			probeURL string
+		}
+		type probeStamp struct {
+			revision string
+			probeURL string
+			at       time.Time
 		}
 		var lastVersion uint64
 		lastByID := make(map[string]health)
 		boundByID := make(map[string]revisionBinding)
+		probedByID := make(map[string]probeStamp)
 		for {
 			if ctx.Err() != nil {
 				return
 			}
 			table, cfgCh := rt.currentRoutes()
 			if table.version != lastVersion {
-				lastByID = make(map[string]health)
+				if !p.v2 {
+					lastByID = make(map[string]health)
+				}
 				lastVersion = table.version
 			}
 
@@ -165,32 +174,44 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 			var pending sync.WaitGroup
 			aborted := false
 
-			eligibleRev := func(resID string) (string, bool) {
+			eligibleRev := func(entry resource) (string, bool) {
 				if !p.v2 {
 					return "", true
 				}
-				assignRev, ok := activeAssignments[resID]
+				assignRev, ok := activeAssignments[entry.id]
 				if !ok {
 					return "", false
 				}
-				if prev, exists := boundByID[resID]; exists {
+				if prev, exists := boundByID[entry.id]; exists {
 					if prev.revision != assignRev {
-						if prev.tableVersion == table.version {
-							// Assignment revision changed before local config updated; wait for matching config.
+						if prev.probeURL == entry.probeURL {
+							// Assignment revision changed before this resource's local config updated.
 							return "", false
 						}
-						boundByID[resID] = revisionBinding{revision: assignRev, tableVersion: table.version}
+						boundByID[entry.id] = revisionBinding{revision: assignRev, probeURL: entry.probeURL}
 					}
 				} else {
-					boundByID[resID] = revisionBinding{revision: assignRev, tableVersion: table.version}
+					boundByID[entry.id] = revisionBinding{revision: assignRev, probeURL: entry.probeURL}
 				}
 				return assignRev, true
 			}
 
+			roundStart := time.Now()
 			for i, entry := range table.resources {
-				assignRev, ok := eligibleRev(entry.id)
+				assignRev, ok := eligibleRev(entry)
 				if !ok {
 					continue
+				}
+				if p.v2 {
+					if stamp, seen := probedByID[entry.id]; seen &&
+						stamp.revision == assignRev &&
+						stamp.probeURL == entry.probeURL &&
+						roundStart.Sub(stamp.at) < probeInterval {
+						if prev, hasPrev := lastByID[entry.id]; hasPrev && prev.AssignmentRevision == assignRev {
+							results[i] = prev
+						}
+						continue
+					}
 				}
 				if entry.probeURL == "" {
 					results[i] = health{ID: entry.id, Status: "unknown", AssignmentRevision: assignRev}
@@ -203,7 +224,7 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 				}
 				if aborted {
 					for j := i; j < len(table.resources); j++ {
-						jRev, jOK := eligibleRev(table.resources[j].id)
+						jRev, jOK := eligibleRev(table.resources[j])
 						if !jOK {
 							continue
 						}
@@ -248,6 +269,16 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 						results[i] = health{ID: entry.id, Status: "unknown"}
 					}
 				} else if results[i].ObservedAt != nil {
+					if prev, hadPrev := lastByID[entry.id]; !hadPrev ||
+						prev.ObservedAt == nil ||
+						!prev.ObservedAt.Equal(*results[i].ObservedAt) ||
+						prev.AssignmentRevision != results[i].AssignmentRevision {
+						probedByID[entry.id] = probeStamp{
+							revision: results[i].AssignmentRevision,
+							probeURL: entry.probeURL,
+							at:       roundStart,
+						}
+					}
 					lastByID[entry.id] = results[i]
 				}
 				if results[i].ObservedAt != nil && (oldest.IsZero() || results[i].ObservedAt.Before(oldest)) {
