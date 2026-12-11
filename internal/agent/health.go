@@ -19,11 +19,12 @@ import (
 const maxControlLine = 64 << 10
 
 type health struct {
-	ID         string     `json:"resource_id"`
-	Status     string     `json:"status"`
-	ObservedAt *time.Time `json:"observed_at,omitempty"`
-	Latency    *int64     `json:"latency_ms,omitempty"`
-	Reason     string     `json:"reason,omitempty"`
+	ID                 string     `json:"resource_id"`
+	Status             string     `json:"status"`
+	ObservedAt         *time.Time `json:"observed_at,omitempty"`
+	Latency            *int64     `json:"latency_ms,omitempty"`
+	Reason             string     `json:"reason,omitempty"`
+	AssignmentRevision string     `json:"-"`
 }
 
 type healthReport struct {
@@ -56,6 +57,21 @@ type probes struct {
 	changed          chan struct{}
 	done             chan struct{}
 	snapshotInterval time.Duration
+	now              func() time.Time
+	// v2 selects the resource.readiness.v1 control protocol negotiated for
+	// this tunnel session. It is fixed for the lifetime of the session.
+	v2 bool
+
+	synced           bool
+	assignmentUpdate uint64
+	assignments      map[string]probeAssignment
+	assignCh         chan struct{}
+}
+
+type probeAssignment struct {
+	revision string
+	// membership identifies an uninterrupted presence in the assignment lists.
+	membership uint64
 }
 
 func validateReportCapacity(resources []resource) error {
@@ -82,27 +98,76 @@ func validateReportCapacity(resources []resource) error {
 	return nil
 }
 
+func (rt *Runtime) effectiveProbeInterval(v2 bool) time.Duration {
+	if v2 && !rt.probeIntervalCustom {
+		return readinessSampleInterval
+	}
+	return rt.probeInterval
+}
+
 func (rt *Runtime) startProbes(ctx context.Context) *probes {
 	p := &probes{
 		changed:          make(chan struct{}),
 		done:             make(chan struct{}),
 		snapshotInterval: rt.snapshotInterval,
+		now:              rt.now,
+		v2:               rt.readinessV2.Load(),
+		assignCh:         make(chan struct{}),
 	}
 	go func() {
 		defer close(p.done)
-		ticker := time.NewTicker(rt.probeInterval)
-		defer ticker.Stop()
+		probeInterval := rt.effectiveProbeInterval(p.v2)
+		var tick <-chan time.Time
+		var timer *time.Timer
+		if p.v2 {
+			timer = time.NewTimer(probeInterval)
+			timer.Stop()
+			defer timer.Stop()
+		} else {
+			ticker := time.NewTicker(probeInterval)
+			defer ticker.Stop()
+			tick = ticker.C
+		}
 
+		type revisionBinding struct {
+			probeAssignment
+			probeURL string
+		}
+		type probeStamp struct {
+			revision string
+			probeURL string
+			at       time.Time
+		}
 		var lastVersion uint64
 		lastByID := make(map[string]health)
+		boundByID := make(map[string]revisionBinding)
+		probedByID := make(map[string]probeStamp)
 		for {
 			if ctx.Err() != nil {
 				return
 			}
 			table, cfgCh := rt.currentRoutes()
 			if table.version != lastVersion {
-				lastByID = make(map[string]health)
+				if !p.v2 {
+					lastByID = make(map[string]health)
+				}
 				lastVersion = table.version
+			}
+
+			var assignCh <-chan struct{}
+			var activeAssignments map[string]probeAssignment
+			if p.v2 {
+				var synced bool
+				synced, activeAssignments, assignCh = p.assignmentSnapshot()
+				if !synced || len(activeAssignments) == 0 {
+					select {
+					case <-ctx.Done():
+						return
+					case <-cfgCh:
+					case <-assignCh:
+					}
+					continue
+				}
 			}
 
 			roundCtx, roundCancel := context.WithTimeout(ctx, rt.probeRoundTimeout)
@@ -110,6 +175,8 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 			go func() {
 				select {
 				case <-cfgCh:
+					roundCancel()
+				case <-assignCh:
 					roundCancel()
 				case <-doneRound:
 				case <-ctx.Done():
@@ -123,9 +190,61 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 			var pending sync.WaitGroup
 			aborted := false
 
+			eligibleRev := func(entry resource) (string, bool) {
+				if !p.v2 {
+					return "", true
+				}
+				assignment, ok := activeAssignments[entry.id]
+				if !ok {
+					return "", false
+				}
+				if prev, exists := boundByID[entry.id]; exists {
+					if prev.membership != assignment.membership {
+						delete(lastByID, entry.id)
+						delete(probedByID, entry.id)
+					} else {
+						revisionChanged := prev.revision != assignment.revision
+						targetChanged := prev.probeURL != entry.probeURL
+						// Keep the last matched pair until both sides of the change arrive.
+						if revisionChanged != targetChanged {
+							return "", false
+						}
+					}
+				}
+				boundByID[entry.id] = revisionBinding{probeAssignment: assignment, probeURL: entry.probeURL}
+				return assignment.revision, true
+			}
+
+			var started []probeStamp
+			var nextProbe time.Time
+			if p.v2 {
+				started = make([]probeStamp, len(table.resources))
+			}
+			schedule := func(at time.Time) {
+				due := at.Add(probeInterval)
+				if nextProbe.IsZero() || due.Before(nextProbe) {
+					nextProbe = due
+				}
+			}
 			for i, entry := range table.resources {
+				assignRev, ok := eligibleRev(entry)
+				if !ok {
+					continue
+				}
+				if p.v2 {
+					if stamp, seen := probedByID[entry.id]; seen &&
+						stamp.revision == assignRev &&
+						stamp.probeURL == entry.probeURL &&
+						time.Now().Before(stamp.at.Add(probeInterval)) {
+						schedule(stamp.at)
+						if prev, hasPrev := lastByID[entry.id]; hasPrev && prev.AssignmentRevision == assignRev {
+							results[i] = prev
+						}
+						continue
+					}
+				}
 				if entry.probeURL == "" {
-					results[i] = health{ID: entry.id, Status: "unknown"}
+					results[i] = health{ID: entry.id, Status: "unknown", AssignmentRevision: assignRev}
 					continue
 				}
 				select {
@@ -134,9 +253,16 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 					aborted = true
 				}
 				if aborted {
+					if p.v2 {
+						schedule(time.Now())
+					}
 					for j := i; j < len(table.resources); j++ {
+						jRev, jOK := eligibleRev(table.resources[j])
+						if !jOK {
+							continue
+						}
 						if table.resources[j].probeURL == "" {
-							results[j] = health{ID: table.resources[j].id, Status: "unknown"}
+							results[j] = health{ID: table.resources[j].id, Status: "unknown", AssignmentRevision: jRev}
 						} else {
 							unfinished[j] = true
 						}
@@ -144,18 +270,32 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 					break
 				}
 				pending.Add(1)
-				go func(idx int, res resource) {
+				go func(idx int, res resource, rev string) {
 					defer pending.Done()
 					defer func() { <-sem }()
+					if roundCtx.Err() != nil {
+						unfinished[idx] = true
+						return
+					}
+					if p.v2 {
+						started[idx] = probeStamp{revision: rev, probeURL: res.probeURL, at: time.Now()}
+					}
 					h, ok := rt.probeHTTP(ctx, roundCtx, res)
 					if ok {
+						h.AssignmentRevision = rev
 						results[idx] = h
 					} else {
 						unfinished[idx] = true
 					}
-				}(i, entry)
+				}(i, entry, assignRev)
 			}
 			pending.Wait()
+			for i, stamp := range started {
+				if !stamp.at.IsZero() {
+					probedByID[table.resources[i].id] = stamp
+					schedule(stamp.at)
+				}
+			}
 			close(doneRound)
 			roundCancel()
 
@@ -191,11 +331,22 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 				ObservedAt: oldest,
 			}, table.version)
 
+			if p.v2 {
+				tick = nil
+				if !nextProbe.IsZero() {
+					timer.Reset(time.Until(nextProbe))
+					tick = timer.C
+				}
+			}
 			select {
 			case <-ctx.Done():
 				return
 			case <-cfgCh:
-			case <-ticker.C:
+			case <-assignCh:
+			case <-tick:
+			}
+			if p.v2 {
+				timer.Stop()
 			}
 		}
 	}()
@@ -263,7 +414,7 @@ func (p *probes) update(report healthReport, configVersion uint64) {
 	if configVersion == p.configVersion && !p.latest.ObservedAt.IsZero() && report.ObservedAt.Before(p.latest.ObservedAt) {
 		return
 	}
-	changed := p.latest.Type == "" || configVersion != p.configVersion || len(p.latest.Resources) != len(report.Resources)
+	changed := p.v2 || p.latest.Type == "" || configVersion != p.configVersion || len(p.latest.Resources) != len(report.Resources)
 	if !changed {
 		for i, previous := range p.latest.Resources {
 			if previous.ID != report.Resources[i].ID || previous.Status != report.Resources[i].Status {
@@ -281,7 +432,37 @@ func (p *probes) update(report healthReport, configVersion uint64) {
 	}
 }
 
+func (p *probes) setAssignments(synced bool, next map[string]string) {
+	p.mu.Lock()
+	p.synced = synced
+	if synced {
+		p.assignmentUpdate++
+		assignments := make(map[string]probeAssignment, len(next))
+		for id, revision := range next {
+			membership := p.assignmentUpdate
+			if prev, ok := p.assignments[id]; ok {
+				membership = prev.membership
+			}
+			assignments[id] = probeAssignment{revision: revision, membership: membership}
+		}
+		p.assignments = assignments
+	}
+	close(p.assignCh)
+	p.assignCh = make(chan struct{})
+	p.mu.Unlock()
+}
+
+func (p *probes) assignmentSnapshot() (bool, map[string]probeAssignment, <-chan struct{}) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.synced, p.assignments, p.assignCh
+}
+
 func (p *probes) report(ctx context.Context, conn net.Conn, releaseSlot func(), onNotice func(CloseNotice)) {
+	if p.v2 {
+		p.reportV2(ctx, conn, releaseSlot, onNotice)
+		return
+	}
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
