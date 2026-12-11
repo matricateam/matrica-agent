@@ -41,7 +41,7 @@ var (
 	v1IDPattern            = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 	errCredentialRejected  = errors.New("Gateway rejected the device credential")
 	ErrNodeAccessDenied    = errors.New("Gateway denied access for this device")
-	errInvalidOTLPResponse = errors.New("invalid OTLP Gateway response")
+	errInvalidOTLPResponse = errors.New("invalid OTLP response")
 )
 
 // DeviceCredential binds tunnel and OTLP telemetry export to one issued device credential.
@@ -74,6 +74,7 @@ type Telemetry struct {
 }
 
 type telemetryOptions struct {
+	direct         bool
 	transport      *http.Transport
 	now            func() time.Time
 	sleep          func(context.Context, time.Duration) error
@@ -180,6 +181,7 @@ func newTelemetry(ctx context.Context, gateway string, cred DeviceCredential, op
 	client := &http.Client{
 		Transport: &telemetryTransport{
 			base:           opts.transport,
+			direct:         opts.direct,
 			cred:           cred,
 			now:            opts.now,
 			sleep:          opts.sleep,
@@ -199,9 +201,14 @@ func newTelemetry(ctx context.Context, gateway string, cred DeviceCredential, op
 		"X-Matrica-Credential-Id": cred.ID,
 		"Authorization":           "Bearer " + cred.Secret,
 	}
+	pathPrefix := "/otlp"
+	if opts.direct {
+		pathPrefix = ""
+		headers = nil
+	}
 	base := origin.String()
 	traceExporter, err := otlptracehttp.New(ctx,
-		otlptracehttp.WithEndpointURL(base+"/otlp/v1/traces"),
+		otlptracehttp.WithEndpointURL(base+pathPrefix+"/v1/traces"),
 		otlptracehttp.WithHeaders(headers),
 		otlptracehttp.WithHTTPClient(client),
 		otlptracehttp.WithCompression(otlptracehttp.NoCompression),
@@ -212,7 +219,7 @@ func newTelemetry(ctx context.Context, gateway string, cred DeviceCredential, op
 		return nil, errors.New("could not initialize trace export")
 	}
 	metricExporter, err := otlpmetrichttp.New(ctx,
-		otlpmetrichttp.WithEndpointURL(base+"/otlp/v1/metrics"),
+		otlpmetrichttp.WithEndpointURL(base+pathPrefix+"/v1/metrics"),
 		otlpmetrichttp.WithHeaders(headers),
 		otlpmetrichttp.WithHTTPClient(client),
 		otlpmetrichttp.WithCompression(otlpmetrichttp.NoCompression),
@@ -280,6 +287,7 @@ func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLa
 
 type telemetryTransport struct {
 	base           http.RoundTripper
+	direct         bool
 	cred           DeviceCredential
 	now            func() time.Time
 	sleep          func(context.Context, time.Duration) error
@@ -340,11 +348,11 @@ func (t *telemetryTransport) RoundTrip(req *http.Request) (*http.Response, error
 			return nil, t.stoppedError()
 		}
 		if err := req.Context().Err(); err != nil {
-			return nil, errors.New("OTLP Gateway export canceled")
+			return nil, errors.New("OTLP export canceled")
 		}
 		remaining := remainingBudget(req.Context(), budgetDeadline, t.now())
 		if remaining <= 0 {
-			return nil, errors.New("OTLP Gateway retry budget exhausted")
+			return nil, errors.New("OTLP retry budget exhausted")
 		}
 		attemptLimit := t.attemptTimeout
 		if remaining < attemptLimit {
@@ -354,6 +362,10 @@ func (t *telemetryTransport) RoundTrip(req *http.Request) (*http.Response, error
 		attemptCtx, attemptCancel := context.WithTimeout(req.Context(), attemptLimit)
 		stopLifetime := context.AfterFunc(t.lifetime, attemptCancel)
 		attemptReq := req.Clone(attemptCtx)
+		if t.direct {
+			// Prevent SDK environment headers or device credentials from crossing this boundary.
+			attemptReq.Header = http.Header{"Content-Type": {otlpContentType}}
+		}
 		if len(payload) > 0 {
 			attemptReq.Body = io.NopCloser(bytes.NewReader(payload))
 			attemptReq.ContentLength = int64(len(payload))
@@ -370,7 +382,7 @@ func (t *telemetryTransport) RoundTrip(req *http.Request) (*http.Response, error
 				return nil, t.stoppedError()
 			}
 			if req.Context().Err() != nil {
-				return nil, errors.New("OTLP Gateway transport canceled")
+				return nil, errors.New("OTLP transport canceled")
 			}
 			rem := remainingBudget(req.Context(), budgetDeadline, t.now())
 			if attempt < t.maxRetries && backoff < rem {
@@ -378,16 +390,16 @@ func (t *telemetryTransport) RoundTrip(req *http.Request) (*http.Response, error
 					if t.stopped() {
 						return nil, t.stoppedError()
 					}
-					return nil, errors.New("OTLP Gateway transport canceled")
+					return nil, errors.New("OTLP transport canceled")
 				}
 				backoff = min(backoff*2, t.maxBackoff)
 				continue
 			}
-			return nil, errors.New("OTLP Gateway transport failed")
+			return nil, errors.New("OTLP transport failed")
 		}
 
 		switch {
-		case resp.StatusCode == http.StatusUnauthorized:
+		case resp.StatusCode == http.StatusUnauthorized && !t.direct:
 			drainAndClose(resp.Body, maxOTLPResponseBytes)
 			attemptCancel()
 			t.cred.Session.Reject()
@@ -412,7 +424,7 @@ func (t *telemetryTransport) RoundTrip(req *http.Request) (*http.Response, error
 				if t.stopped() {
 					return nil, t.stoppedError()
 				}
-				return nil, errors.New("OTLP Gateway export canceled")
+				return nil, errors.New("OTLP export canceled")
 			}
 			backoff = min(backoff*2, t.maxBackoff)
 			continue
@@ -487,7 +499,7 @@ func sanitizeOTLPResponse(path string, body []byte) ([]byte, error) {
 		return nil, nil
 	}
 	switch path {
-	case "/otlp/v1/traces":
+	case "/otlp/v1/traces", "/v1/traces":
 		var msg tracepb.ExportTraceServiceResponse
 		if err := proto.Unmarshal(body, &msg); err != nil || len(msg.ProtoReflect().GetUnknown()) > 0 {
 			return nil, errInvalidOTLPResponse
@@ -518,7 +530,7 @@ func sanitizeOTLPResponse(path string, body []byte) ([]byte, error) {
 		}
 		return nil, nil
 
-	case "/otlp/v1/metrics":
+	case "/otlp/v1/metrics", "/v1/metrics":
 		var msg metricpb.ExportMetricsServiceResponse
 		if err := proto.Unmarshal(body, &msg); err != nil || len(msg.ProtoReflect().GetUnknown()) > 0 {
 			return nil, errInvalidOTLPResponse

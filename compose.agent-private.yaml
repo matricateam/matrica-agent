@@ -1,0 +1,16 @@
+services:
+  agent:
+    environment:
+      MATRICA_GATEWAY_URL: ${MATRICA_GATEWAY_URL:?Set the private HTTPS Gateway origin}
+      MATRICA_GATEWAY_CA_FILE: /run/matrica-private/gateway-ca.crt
+      MATRICA_OTLP_URL: ${MATRICA_OTLP_URL:?Set the private HTTPS Collector origin}
+      MATRICA_OTLP_CA_FILE: /run/matrica-private/collector-ca.crt
+      MATRICA_OTLP_CERT_FILE: /run/matrica-private/client.crt
+      MATRICA_OTLP_KEY_FILE: /run/matrica-private/client.key
+    volumes:
+      - type: bind
+        source: ${MATRICA_AGENT_TLS_DIR:?Set the Agent TLS directory}
+        target: /run/matrica-private
+        read_only: true
+        bind:
+          create_host_path: false

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -16,12 +17,18 @@ import (
 	"github.com/coder/websocket"
 	"github.com/hashicorp/yamux"
 	"github.com/matricateam/matrica-agent/internal/session"
+	"go.opentelemetry.io/otel/metric"
 )
 
 // Run connects to the configured Gateway and serves tunnels for a single
 // credential issuance. Recovery starts a new Run with the new credential.
 func Run(ctx context.Context, gateway string, credential DeviceCredential, resources []Resource) error {
-	return runWithGateway(ctx, gateway, credential, resources, &http.Transport{
+	return RunWithConfig(ctx, gateway, credential, Config{Resources: resources})
+}
+
+func RunWithConfig(ctx context.Context, gateway string, credential DeviceCredential, cfg Config) error {
+	return runWithGatewayConfig(ctx, gateway, credential, cfg, &http.Transport{
+		TLSClientConfig:     cfg.GatewayTLS,
 		DialContext:         (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
 		TLSHandshakeTimeout: 3 * time.Second,
 		IdleConnTimeout:     30 * time.Second,
@@ -71,7 +78,22 @@ func runWithGatewayConfig(ctx context.Context, gateway string, credential Device
 
 	opts := defaultTelemetryOptions()
 	opts.transport = transport.Clone()
-	tel, err := newTelemetry(runCtx, origin.String(), credential, opts)
+	telemetryOrigin := origin.String()
+	if cfg.CollectorURL != "" {
+		if cfg.CollectorTLS == nil || len(cfg.CollectorTLS.Certificates) == 0 {
+			return errors.New("direct OTLP requires a client certificate")
+		}
+		opts.direct = true
+		opts.transport = &http.Transport{
+			TLSClientConfig:     cfg.CollectorTLS.Clone(),
+			DialContext:         (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
+			TLSHandshakeTimeout: 3 * time.Second,
+			IdleConnTimeout:     30 * time.Second,
+		}
+		opts.transport.TLSClientConfig.MinVersion = max(opts.transport.TLSClientConfig.MinVersion, tls.VersionTLS12)
+		telemetryOrigin = cfg.CollectorURL
+	}
+	tel, err := newTelemetry(runCtx, telemetryOrigin, credential, opts)
 	if err != nil {
 		return err
 	}
@@ -89,6 +111,22 @@ func runWithGatewayConfig(ctx context.Context, gateway string, credential Device
 	if err != nil {
 		return err
 	}
+	if opts.direct {
+		_, err := tel.Metrics.Meter("matrica.agent").Int64ObservableGauge(
+			"matrica.agent.gateway.tunnel.connected",
+			metric.WithInt64Callback(func(_ context.Context, observer metric.Int64Observer) error {
+				var connected int64
+				if rt.Connected() {
+					connected = 1
+				}
+				observer.Observe(connected)
+				return nil
+			}),
+		)
+		if err != nil {
+			return err
+		}
+	}
 	defer transport.CloseIdleConnections()
 
 	client := &http.Client{Transport: transport, CheckRedirect: refuseRedirect}
@@ -99,7 +137,10 @@ func runWithGatewayConfig(ctx context.Context, gateway string, credential Device
 	headers.Set("Authorization", "Bearer "+credential.Secret)
 	origin.Path = "/_matrica/agent/v1/tunnel"
 
-	loopCtx := tel.ctx
+	loopCtx := runCtx
+	if !opts.direct {
+		loopCtx = tel.ctx
+	}
 	delay := time.Second
 	for loopCtx.Err() == nil && credential.Session.CanAttempt(time.Now()) {
 		start := time.Now()
