@@ -8,6 +8,11 @@ services:
     environment:
       MATRICA_CONTROL_URL: ${MATRICA_CONTROL_URL:-}
       MATRICA_GATEWAY_URL: ${MATRICA_GATEWAY_URL:-}
+      MATRICA_GATEWAY_CA_FILE: ${MATRICA_GATEWAY_CA_FILE:-}
+      MATRICA_OTLP_URL: ${MATRICA_OTLP_URL:-}
+      MATRICA_OTLP_CA_FILE: ${MATRICA_OTLP_CA_FILE:-}
+      MATRICA_OTLP_CERT_FILE: ${MATRICA_OTLP_CERT_FILE:-}
+      MATRICA_OTLP_KEY_FILE: ${MATRICA_OTLP_KEY_FILE:-}
     volumes:
       - agent-config:/var/lib/matrica
       - type: bind

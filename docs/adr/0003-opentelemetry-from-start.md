@@ -1,6 +1,8 @@
 # ADR-0003 — OpenTelemetry از ابتدای پیاده‌سازی
 
-**تصمیم فنی:** OpenTelemetry از ابتدا و پشتهٔ مستقل Collector، Prometheus، Tempo و Grafana روی Coolify.
+> بند مسیر OTLP ایجنت برای استقرار خصوصی در تصمیم جدید بازبینی شده است. [معماری اتصال خصوصی ایجنت](../architecture/private-telemetry.md)
+
+**تصمیم فنی پیشنهادی:** OpenTelemetry از ابتدا و پشتهٔ مستقل Collector، Prometheus، Tempo و Grafana روی Coolify.
 
 **وضعیت سند:** در بازبینی.
 
@@ -11,7 +13,7 @@
 ## تصمیم
 
 - Control Plane، Gateway و Agent از اولین برش اجرایی با OpenTelemetry برای عملیات اصلی Instrument می‌شوند. سرویس‌ها Trace Context را در قراردادهای داخلیِ پشتیبانی‌شده منتقل می‌کنند و Metrics و Traces را از مسیر OTLP تحویل می‌دهند.
-- Metric Labelها از مقادیر محدود انتخاب می‌شوند. Token، Device Credential، هدرهای احراز هویت و محتوای درخواست وارد Telemetry نمی‌شوند. Agent با OTLP/HTTPS از Endpoint اختصاصی احرازشده روی Gateway به Collector داخلی می‌رسد. Gateway محدودهٔ دستگاه و نرخ ارسال را کنترل می‌کند.
+- Metric Labelها از مقادیر محدود انتخاب می‌شوند. Token، Device Credential، هدرهای احراز هویت و محتوای درخواست وارد Telemetry نمی‌شوند. در استقرار سازگار v1، Agent با OTLP/HTTPS از Endpoint اختصاصی احرازشده روی Gateway به Collector داخلی می‌رسد. در استقرار خصوصی جدید، Agent مستقیماً با mTLS به ورودی اختصاصی Node در Collector متصل می‌شود.
 - Audit و وضعیت قابل مشاهده در Dashboard از مسیر دادهٔ محصول در Control Plane، PostgreSQL و SSE تأمین می‌شوند. خرابی Collector یا Trace Sampling شرط ثبت Audit یا عبور درخواست به Resource را تغییر نمی‌دهد.
 
 ## استقرار دمو

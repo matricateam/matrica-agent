@@ -3,6 +3,7 @@ package agent
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"log"
@@ -58,6 +59,9 @@ type CloseNotice struct {
 }
 
 type Config struct {
+	GatewayTLS            *tls.Config
+	CollectorURL          string
+	CollectorTLS          *tls.Config
 	Resources             []Resource
 	Traces                trace.TracerProvider
 	Metrics               metric.MeterProvider

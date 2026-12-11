@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -34,6 +36,25 @@ func runTunnel(ctx context.Context, args []string, stderr io.Writer, now func() 
 		fmt.Fprintln(stderr, "نشانی درگاه را با --gateway یا MATRICA_GATEWAY_URL بدهید.")
 		return 2
 	}
+	gatewayTLS, err := tlsClientConfig(os.Getenv("MATRICA_GATEWAY_CA_FILE"), "", "")
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	collectorURL := os.Getenv("MATRICA_OTLP_URL")
+	var collectorTLS *tls.Config
+	if collectorURL != "" {
+		certFile, keyFile := os.Getenv("MATRICA_OTLP_CERT_FILE"), os.Getenv("MATRICA_OTLP_KEY_FILE")
+		if certFile == "" || keyFile == "" {
+			fmt.Fprintln(stderr, "برای ارسال مستقیم OTLP، گواهی و کلید ایجنت را تنظیم کنید.")
+			return 2
+		}
+		collectorTLS, err = tlsClientConfig(os.Getenv("MATRICA_OTLP_CA_FILE"), certFile, keyFile)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+	}
 	resources, err := loadResources(*resourceFile)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -59,9 +80,9 @@ func runTunnel(ctx context.Context, args []string, stderr io.Writer, now func() 
 		fmt.Fprintln(stderr, recoverMessage)
 		return 1
 	}
-	err = agent.Run(ctx, *gateway, agent.DeviceCredential{
+	err = agent.RunWithConfig(ctx, *gateway, agent.DeviceCredential{
 		ID: record.CredentialID, Secret: record.Secret, ExpiresAt: record.ExpiresAt, Session: &credential,
-	}, resources)
+	}, agent.Config{Resources: resources, GatewayTLS: gatewayTLS, CollectorURL: collectorURL, CollectorTLS: collectorTLS})
 	if err == nil || errors.Is(ctx.Err(), context.Canceled) {
 		return 0
 	}
@@ -115,4 +136,26 @@ func loadResources(path string) ([]agent.Resource, error) {
 		return nil, errors.New("فایل سرویس‌های محلی باید آرایه‌ای JSON از id، url و health_path اختیاری باشد")
 	}
 	return resources, nil
+}
+
+func tlsClientConfig(caFile, certFile, keyFile string) (*tls.Config, error) {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if caFile != "" {
+		pem, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, errors.New("خواندن CA خصوصی ممکن نشد")
+		}
+		cfg.RootCAs = x509.NewCertPool()
+		if !cfg.RootCAs.AppendCertsFromPEM(pem) {
+			return nil, errors.New("CA خصوصی معتبر نیست")
+		}
+	}
+	if certFile != "" {
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			return nil, errors.New("خواندن گواهی و کلید OTLP ممکن نشد")
+		}
+		cfg.Certificates = []tls.Certificate{cert}
+	}
+	return cfg, nil
 }
