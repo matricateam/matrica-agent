@@ -110,8 +110,17 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 	go func() {
 		defer close(p.done)
 		probeInterval := rt.effectiveProbeInterval(p.v2)
-		ticker := time.NewTicker(probeInterval)
-		defer ticker.Stop()
+		var tick <-chan time.Time
+		var timer *time.Timer
+		if p.v2 {
+			timer = time.NewTimer(probeInterval)
+			timer.Stop()
+			defer timer.Stop()
+		} else {
+			ticker := time.NewTicker(probeInterval)
+			defer ticker.Stop()
+			tick = ticker.C
+		}
 
 		type revisionBinding struct {
 			revision string
@@ -183,20 +192,28 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 					return "", false
 				}
 				if prev, exists := boundByID[entry.id]; exists {
-					if prev.revision != assignRev {
-						if prev.probeURL == entry.probeURL {
-							// Assignment revision changed before this resource's local config updated.
-							return "", false
-						}
-						boundByID[entry.id] = revisionBinding{revision: assignRev, probeURL: entry.probeURL}
+					revisionChanged := prev.revision != assignRev
+					targetChanged := prev.probeURL != entry.probeURL
+					// Keep the last matched pair until both sides of the change arrive.
+					if revisionChanged != targetChanged {
+						return "", false
 					}
-				} else {
-					boundByID[entry.id] = revisionBinding{revision: assignRev, probeURL: entry.probeURL}
 				}
+				boundByID[entry.id] = revisionBinding{revision: assignRev, probeURL: entry.probeURL}
 				return assignRev, true
 			}
 
-			roundStart := time.Now()
+			var started []probeStamp
+			var nextProbe time.Time
+			if p.v2 {
+				started = make([]probeStamp, len(table.resources))
+			}
+			schedule := func(at time.Time) {
+				due := at.Add(probeInterval)
+				if nextProbe.IsZero() || due.Before(nextProbe) {
+					nextProbe = due
+				}
+			}
 			for i, entry := range table.resources {
 				assignRev, ok := eligibleRev(entry)
 				if !ok {
@@ -206,7 +223,8 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 					if stamp, seen := probedByID[entry.id]; seen &&
 						stamp.revision == assignRev &&
 						stamp.probeURL == entry.probeURL &&
-						roundStart.Sub(stamp.at) < probeInterval {
+						time.Now().Before(stamp.at.Add(probeInterval)) {
+						schedule(stamp.at)
 						if prev, hasPrev := lastByID[entry.id]; hasPrev && prev.AssignmentRevision == assignRev {
 							results[i] = prev
 						}
@@ -223,6 +241,9 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 					aborted = true
 				}
 				if aborted {
+					if p.v2 {
+						schedule(time.Now())
+					}
 					for j := i; j < len(table.resources); j++ {
 						jRev, jOK := eligibleRev(table.resources[j])
 						if !jOK {
@@ -240,6 +261,13 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 				go func(idx int, res resource, rev string) {
 					defer pending.Done()
 					defer func() { <-sem }()
+					if roundCtx.Err() != nil {
+						unfinished[idx] = true
+						return
+					}
+					if p.v2 {
+						started[idx] = probeStamp{revision: rev, probeURL: res.probeURL, at: time.Now()}
+					}
 					h, ok := rt.probeHTTP(ctx, roundCtx, res)
 					if ok {
 						h.AssignmentRevision = rev
@@ -250,6 +278,12 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 				}(i, entry, assignRev)
 			}
 			pending.Wait()
+			for i, stamp := range started {
+				if !stamp.at.IsZero() {
+					probedByID[table.resources[i].id] = stamp
+					schedule(stamp.at)
+				}
+			}
 			close(doneRound)
 			roundCancel()
 
@@ -269,16 +303,6 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 						results[i] = health{ID: entry.id, Status: "unknown"}
 					}
 				} else if results[i].ObservedAt != nil {
-					if prev, hadPrev := lastByID[entry.id]; !hadPrev ||
-						prev.ObservedAt == nil ||
-						!prev.ObservedAt.Equal(*results[i].ObservedAt) ||
-						prev.AssignmentRevision != results[i].AssignmentRevision {
-						probedByID[entry.id] = probeStamp{
-							revision: results[i].AssignmentRevision,
-							probeURL: entry.probeURL,
-							at:       roundStart,
-						}
-					}
 					lastByID[entry.id] = results[i]
 				}
 				if results[i].ObservedAt != nil && (oldest.IsZero() || results[i].ObservedAt.Before(oldest)) {
@@ -295,12 +319,22 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 				ObservedAt: oldest,
 			}, table.version)
 
+			if p.v2 {
+				tick = nil
+				if !nextProbe.IsZero() {
+					timer.Reset(time.Until(nextProbe))
+					tick = timer.C
+				}
+			}
 			select {
 			case <-ctx.Done():
 				return
 			case <-cfgCh:
 			case <-assignCh:
-			case <-ticker.C:
+			case <-tick:
+			}
+			if p.v2 {
+				timer.Stop()
 			}
 		}
 	}()

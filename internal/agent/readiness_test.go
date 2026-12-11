@@ -162,10 +162,20 @@ func TestReadinessV2LifecycleAndRetry(t *testing.T) {
 }
 
 func TestReadinessV2TargetChangeWithDelayedConfig(t *testing.T) {
+	t.Run("assignment first", func(t *testing.T) {
+		testReadinessV2TargetChange(t, true)
+	})
+	t.Run("config first", func(t *testing.T) {
+		testReadinessV2TargetChange(t, false)
+	})
+}
+
+func testReadinessV2TargetChange(t *testing.T, assignmentFirst bool) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	var api1Hits atomic.Int32
+	var api1Hits, api2Hits atomic.Int32
 	api1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		api1Hits.Add(1)
 		w.WriteHeader(http.StatusOK)
@@ -173,6 +183,7 @@ func TestReadinessV2TargetChangeWithDelayedConfig(t *testing.T) {
 	defer api1.Close()
 
 	api2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		api2Hits.Add(1)
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer api2.Close()
@@ -240,41 +251,56 @@ func TestReadinessV2TargetChangeWithDelayedConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Update assignment to ra_18 BEFORE local config updates to api2.
-	// Neither old-target probes nor ra_18 reports may occur until UpdateResources runs.
-	if _, err := ctrl.Write([]byte(`{"kind":"resource.readiness.assignments.v1","assignments":[{"resource_id":"res_api_01","assignment_revision":"ra_18"}]}` + "\n")); err != nil {
-		t.Fatal(err)
+	updateAssignment := func() {
+		t.Helper()
+		if _, err := ctrl.Write([]byte(`{"kind":"resource.readiness.assignments.v1","assignments":[{"resource_id":"res_api_01","assignment_revision":"ra_18"}]}` + "\n")); err != nil {
+			t.Fatal(err)
+		}
 	}
-	time.Sleep(25 * time.Millisecond)
-	hitsBeforeWait := api1Hits.Load()
-	_ = ctrl.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
-	if line, err := reader.ReadString('\n'); err == nil {
-		t.Fatalf("unexpected report before local config updated for ra_18: %q", line)
+	updateTarget := func() {
+		t.Helper()
+		if err := rt.UpdateResources([]Resource{{ID: "res_api_01", URL: api2.URL, HealthPath: "/healthz"}}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if api1Hits.Load() != hitsBeforeWait {
-		t.Fatalf("old target api1 was probed while ra_18 awaited local config: before=%d after=%d", hitsBeforeWait, api1Hits.Load())
+	assertNoReport := func() {
+		t.Helper()
+		_ = ctrl.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+		if line, err := reader.ReadString('\n'); err == nil {
+			t.Fatalf("unexpected report before the target and assignment matched: %q", line)
+		} else if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
+			t.Fatalf("waiting for report: %v", err)
+		}
+		_ = ctrl.SetReadDeadline(deadline)
 	}
-	// An unrelated UpdateResources call (res_api_01 still on api1) must NOT unlock ra_18.
-	if err := rt.UpdateResources([]Resource{
-		{ID: "res_api_01", URL: api1.URL, HealthPath: "/healthz"},
-		{ID: "res_other", URL: api2.URL, HealthPath: "/healthz"},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(25 * time.Millisecond)
-	_ = ctrl.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
-	if line, err := reader.ReadString('\n'); err == nil {
-		t.Fatalf("unexpected report after unrelated UpdateResources for ra_18: %q", line)
-	}
-	if api1Hits.Load() != hitsBeforeWait {
-		t.Fatalf("old target api1 was probed after unrelated UpdateResources: before=%d after=%d", hitsBeforeWait, api1Hits.Load())
-	}
-	_ = ctrl.SetDeadline(deadline)
 
-	if err := rt.UpdateResources([]Resource{{ID: "res_api_01", URL: api2.URL, HealthPath: "/healthz"}}); err != nil {
-		t.Fatal(err)
+	if assignmentFirst {
+		updateAssignment()
+		// Let the control loop consume the assignment before checking old-target traffic.
+		time.Sleep(25 * time.Millisecond)
+		oldHits := api1Hits.Load()
+		assertNoReport()
+		if err := rt.UpdateResources([]Resource{
+			{ID: "res_api_01", URL: api1.URL, HealthPath: "/healthz"},
+			{ID: "res_other", URL: api2.URL, HealthPath: "/healthz"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		assertNoReport()
+		if got := api1Hits.Load(); got != oldHits {
+			t.Fatalf("old target was probed while waiting for config: before=%d after=%d", oldHits, got)
+		}
+		nowUnix.Add(1)
+		updateTarget()
+	} else {
+		updateTarget()
+		assertNoReport()
+		if got := api2Hits.Load(); got != 0 {
+			t.Fatalf("new target was probed %d times before the new assignment", got)
+		}
+		nowUnix.Add(1)
+		updateAssignment()
 	}
-	nowUnix.Add(1)
 	rep2 := readReport()
 	if rep2.AssignmentRevision != "ra_18" || rep2.Status != "not_ready" {
 		t.Fatalf("expected first report after config update to be ra_18 not_ready, got: %+v", rep2)
@@ -370,7 +396,7 @@ func TestReadinessV2ProbeInterval(t *testing.T) {
 func TestReadinessV2UnchangedResourceNotReprobedOnAssignmentUpdate(t *testing.T) {
 	var mu sync.Mutex
 	var api1Hits []time.Time
-	var api2Hits atomic.Int32
+	var api2Hits []time.Time
 
 	api1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -381,7 +407,9 @@ func TestReadinessV2UnchangedResourceNotReprobedOnAssignmentUpdate(t *testing.T)
 	defer api1.Close()
 
 	api2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		api2Hits.Add(1)
+		mu.Lock()
+		api2Hits = append(api2Hits, time.Now())
+		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer api2.Close()
@@ -434,18 +462,21 @@ func TestReadinessV2UnchangedResourceNotReprobedOnAssignmentUpdate(t *testing.T)
 		time.Sleep(5 * time.Millisecond)
 	}
 
+	// Introduce the second resource between periodic probes of the first.
+	time.Sleep(wantInterval / 3)
+
 	// Add res_api_02 in a new assignment list while res_api_01 is unchanged.
 	if _, err := ctrl.Write([]byte(`{"kind":"resource.readiness.assignments.v1","assignments":[{"resource_id":"res_api_01","assignment_revision":"ra_1"},{"resource_id":"res_api_02","assignment_revision":"ra_2"}]}` + "\n")); err != nil {
 		t.Fatal(err)
 	}
 
-	// Wait for res_api_02 to be probed and for res_api_01 to have its 2nd periodic probe.
+	// Wait for both resources to be probed twice.
 	deadline = time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
 		mu.Lock()
-		n1 := len(api1Hits)
+		n1, n2 := len(api1Hits), len(api2Hits)
 		mu.Unlock()
-		if api2Hits.Load() >= 1 && n1 >= 2 {
+		if n1 >= 2 && n2 >= 2 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -453,16 +484,16 @@ func TestReadinessV2UnchangedResourceNotReprobedOnAssignmentUpdate(t *testing.T)
 	cancel()
 	<-done
 
-	if api2Hits.Load() < 1 {
-		t.Fatal("expected newly assigned res_api_02 to be probed")
-	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(api1Hits) < 2 {
-		t.Fatalf("expected at least 2 probes for res_api_01, got %d", len(api1Hits))
-	}
-	delta := api1Hits[1].Sub(api1Hits[0])
-	if delta < wantInterval-20*time.Millisecond {
-		t.Fatalf("unchanged res_api_01 was re-probed too early on assignment update: %v (want >= %v)", delta, wantInterval-20*time.Millisecond)
+	for id, hits := range map[string][]time.Time{"res_api_01": api1Hits, "res_api_02": api2Hits} {
+		if len(hits) < 2 {
+			t.Fatalf("%s: expected at least 2 probes, got %d", id, len(hits))
+		}
+		delta := hits[1].Sub(hits[0])
+		lower, upper := wantInterval-20*time.Millisecond, wantInterval+40*time.Millisecond
+		if delta < lower || delta > upper {
+			t.Errorf("%s: probe interval %v outside [%v, %v]", id, delta, lower, upper)
+		}
 	}
 }
