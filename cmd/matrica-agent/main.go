@@ -101,7 +101,6 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		fmt.Fprintln(stderr, "نشانی Control Plane پذیرفته نشد:", err)
 		return 2
 	}
-	client.SupportsDeviceMetadata = true
 	if *hostname == "" {
 		*hostname, _ = os.Hostname()
 	}
