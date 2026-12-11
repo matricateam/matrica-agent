@@ -70,13 +70,14 @@ func displayURLNegotiated(h http.Header) bool {
 }
 
 type readinessReport struct {
-	Kind               string `json:"kind"`
-	EventID            string `json:"event_id"`
-	ResourceID         string `json:"resource_id"`
-	AssignmentRevision string `json:"assignment_revision"`
-	SampledAt          string `json:"sampled_at"`
-	Status             string `json:"status"`
-	DisplayURL         string `json:"display_url,omitempty"`
+	Kind               string          `json:"kind"`
+	EventID            string          `json:"event_id"`
+	ResourceID         string          `json:"resource_id"`
+	AssignmentRevision string          `json:"assignment_revision"`
+	SampledAt          string          `json:"sampled_at"`
+	Status             string          `json:"status"`
+	DisplayURL         string          `json:"display_url,omitempty"`
+	Device             *DeviceMetadata `json:"device,omitempty"`
 }
 
 type readinessInbound struct {
@@ -211,8 +212,10 @@ func (p *probes) reportV2(ctx context.Context, conn net.Conn, releaseSlot func()
 					continue
 				}
 				displayURL := ""
+				var device *DeviceMetadata
 				if p.displayURLSupported {
 					displayURL = h.DisplayURL
+					device = latest.Device
 				}
 				pending[h.ID] = &pendingSample{
 					sampledAt: at,
@@ -221,6 +224,7 @@ func (p *probes) reportV2(ctx context.Context, conn net.Conn, releaseSlot func()
 						Kind: kindReadinessReport, EventID: newEventID(), ResourceID: h.ID,
 						AssignmentRevision: h.AssignmentRevision, SampledAt: at.Format(time.RFC3339), Status: h.Status,
 						DisplayURL: displayURL,
+						Device:     device,
 					},
 				}
 			}

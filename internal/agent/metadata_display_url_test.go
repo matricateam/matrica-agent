@@ -239,3 +239,167 @@ func TestDisplayURLNegotiated(t *testing.T) {
 		t.Fatal("expected displayURLNegotiated=true when resource.display_url.v1 is advertised")
 	}
 }
+
+func TestReadinessV2DeviceMetadataAndDisplayURLManagementAPI(t *testing.T) {
+	var routedPath string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		routedPath = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+	u, _ := url.Parse(upstream.URL)
+	wantDisplayURL := u.Scheme + "://" + u.Host
+
+	wantDevice := DeviceMetadata{
+		Hostname:     "edge-v2",
+		OS:           "linux",
+		Arch:         "amd64",
+		AgentVersion: "v1.2.0",
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Simulated Control Plane management store updated from Gateway readiness reports.
+	storedDisplayURL := make(chan string, 1)
+	gotReportCh := make(chan readinessReport, 1)
+
+	gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/workspaces/ws_1/resources" {
+			select {
+			case val := <-storedDisplayURL:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []map[string]any{
+						{"id": "res_1", "display_url": val},
+					},
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+			return
+		}
+		if r.URL.Path != "/_matrica/agent/v1/tunnel" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("X-Matrica-Session-Expires-At", time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+		w.Header().Set(capabilitiesHeader, readinessCapability+";max_assignment_frame_bytes=65536, "+displayURLCapability)
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{tunnelSubprotocol}})
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		netConn := websocket.NetConn(r.Context(), conn, websocket.MessageBinary)
+		conf := yamux.DefaultConfig()
+		conf.LogOutput = io.Discard
+		sess, err := yamux.Client(netConn, conf)
+		if err != nil {
+			return
+		}
+		defer sess.Close()
+
+		stream, err := sess.OpenStream()
+		if err != nil {
+			return
+		}
+		defer stream.Close()
+		if _, err := stream.Write([]byte{'M', 'T', 0x01, 0x02}); err != nil {
+			return
+		}
+		assignFrame, _ := json.Marshal(map[string]any{
+			"kind": kindReadinessAssignments,
+			"assignments": []map[string]string{
+				{"resource_id": "res_1", "assignment_revision": "rev_1"},
+			},
+		})
+		if _, err := stream.Write(append(assignFrame, '\n')); err != nil {
+			return
+		}
+
+		line, err := bufio.NewReader(stream).ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var rep readinessReport
+		if err := json.Unmarshal(line, &rep); err == nil {
+			select {
+			case storedDisplayURL <- rep.DisplayURL:
+			default:
+			}
+			select {
+			case gotReportCh <- rep:
+			default:
+			}
+		}
+		cancel()
+	}))
+	defer gateway.Close()
+
+	cfg := Config{
+		Device: wantDevice,
+		Resources: []Resource{{
+			ID:         "res_1",
+			URL:        upstream.URL + "/internal/secret-path",
+			HealthPath: "/healthz",
+		}},
+		ProbeInterval:    50 * time.Millisecond,
+		SnapshotInterval: 100 * time.Millisecond,
+	}
+	transport := gateway.Client().Transport.(*http.Transport).Clone()
+	done := make(chan error, 1)
+	go func() {
+		done <- runWithGatewayConfig(ctx, gateway.URL, DeviceCredential{
+			ID:        "cred_1",
+			Secret:    "dc_secret_1",
+			ExpiresAt: time.Now().Add(time.Hour),
+		}, cfg, transport)
+	}()
+
+	select {
+	case rep := <-gotReportCh:
+		if rep.Device == nil || *rep.Device != wantDevice {
+			t.Fatalf("readinessReport.Device = %+v, want %+v", rep.Device, wantDevice)
+		}
+		if rep.DisplayURL != wantDisplayURL {
+			t.Fatalf("readinessReport.DisplayURL = %q, want %q", rep.DisplayURL, wantDisplayURL)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for readiness v2 report")
+	}
+
+	// Verify GET .../resources returns the sanitized display_url.
+	resp, err := gateway.Client().Get(gateway.URL + "/api/v1/workspaces/ws_1/resources")
+	if err != nil {
+		t.Fatalf("GET resources: %v", err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Items []struct {
+			ID         string `json:"id"`
+			DisplayURL string `json:"display_url"`
+		} `json:"items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode resources: %v", err)
+	}
+	if len(body.Items) != 1 || body.Items[0].DisplayURL != wantDisplayURL {
+		t.Fatalf("GET resources = %+v, want display_url %q", body.Items, wantDisplayURL)
+	}
+
+	// Verify local routing still uses Resource.URL with its local path.
+	rt, err := NewWithConfig(cfg)
+	if err != nil {
+		t.Fatalf("NewWithConfig: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://agent.local/ping", nil)
+	req.Header.Set("X-Matrica-Resource-Id", "res_1")
+	rec := httptest.NewRecorder()
+	rt.serveHTTP(rec, req)
+	if rec.Code != http.StatusOK || routedPath != "/internal/secret-path/ping" {
+		t.Fatalf("local routing failed: status=%d path=%q", rec.Code, routedPath)
+	}
+
+	cancel()
+	<-done
+}

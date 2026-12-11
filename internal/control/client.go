@@ -166,21 +166,29 @@ func (c *Client) endpoint(segments ...string) string {
 	return u.String()
 }
 
-func (c *Client) enrollmentDevice(device Device) Device {
-	if c.SupportsDeviceMetadata {
-		return device
-	}
+func (c *Client) legacyDevice(device Device) Device {
 	return Device{
 		Hostname: device.Hostname,
 		OS:       device.OS,
 	}
 }
 
+func isStrictReject(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.Status == http.StatusBadRequest
+}
+
 // Join consumes a one-time enrollment token (JoinWithToken).
 func (c *Client) Join(ctx context.Context, enrollmentToken string, device Device) (Credential, error) {
-	body := map[string]interface{}{"enrollment_token": enrollmentToken, "device": c.enrollmentDevice(device)}
+	payload := c.legacyDevice(device)
+	if c.SupportsDeviceMetadata {
+		payload = device
+	}
 	var cred Credential
-	err := c.do(ctx, "JoinWithToken", http.MethodPost, c.endpoint("agent", "v1", "enrollments", "join"), "", body, http.StatusCreated, &cred)
+	err := c.do(ctx, "JoinWithToken", http.MethodPost, c.endpoint("agent", "v1", "enrollments", "join"), "", map[string]interface{}{"enrollment_token": enrollmentToken, "device": payload}, http.StatusCreated, &cred)
+	if err != nil && c.SupportsDeviceMetadata && isStrictReject(err) {
+		err = c.do(ctx, "JoinWithToken", http.MethodPost, c.endpoint("agent", "v1", "enrollments", "join"), "", map[string]interface{}{"enrollment_token": enrollmentToken, "device": c.legacyDevice(device)}, http.StatusCreated, &cred)
+	}
 	if err == nil {
 		err = cred.validate()
 	}
@@ -190,9 +198,15 @@ func (c *Client) Join(ctx context.Context, enrollmentToken string, device Device
 // Start begins a platform-approval enrollment (StartEnrollment).
 // mode is "headless" or "manual".
 func (c *Client) Start(ctx context.Context, mode string, device Device) (Pending, error) {
-	body := map[string]interface{}{"mode": mode, "device": c.enrollmentDevice(device)}
+	payload := c.legacyDevice(device)
+	if c.SupportsDeviceMetadata {
+		payload = device
+	}
 	var p Pending
-	err := c.do(ctx, "StartEnrollment", http.MethodPost, c.endpoint("agent", "v1", "enrollments"), "", body, http.StatusCreated, &p)
+	err := c.do(ctx, "StartEnrollment", http.MethodPost, c.endpoint("agent", "v1", "enrollments"), "", map[string]interface{}{"mode": mode, "device": payload}, http.StatusCreated, &p)
+	if err != nil && c.SupportsDeviceMetadata && isStrictReject(err) {
+		err = c.do(ctx, "StartEnrollment", http.MethodPost, c.endpoint("agent", "v1", "enrollments"), "", map[string]interface{}{"mode": mode, "device": c.legacyDevice(device)}, http.StatusCreated, &p)
+	}
 	if err == nil && (p.EnrollmentID == "" || p.ClaimProof == "" || p.PairingCode == "") {
 		err = errors.New("control plane returned an incomplete enrollment")
 	}
