@@ -41,14 +41,31 @@ const (
 
 var (
 	traceStateValuePattern = regexp.MustCompile(`^[A-Za-z0-9._:/-]{1,64}$`)
+	displayURLPattern      = regexp.MustCompile(`^https?://[^\s@/?#]+$`)
 	errUpgradeNotSupported = errors.New("HTTP upgrade is not supported in P0")
 	errBodyIdleTimeout     = errors.New("upstream response body idle timeout")
 )
+
+const maxDisplayURLLength = 256
+
+// DeviceMetadata is display-only device information reported during
+// handshake and periodic status reports.
+type DeviceMetadata struct {
+	Hostname     string `json:"hostname,omitempty"`
+	OS           string `json:"os,omitempty"`
+	Arch         string `json:"arch,omitempty"`
+	AgentVersion string `json:"agent_version,omitempty"`
+}
+
+func (d DeviceMetadata) isEmpty() bool {
+	return d.Hostname == "" && d.OS == "" && d.Arch == "" && d.AgentVersion == ""
+}
 
 type Resource struct {
 	ID         string `json:"id"`
 	URL        string `json:"url"`
 	HealthPath string `json:"health_path,omitempty"`
+	DisplayURL string `json:"display_url,omitempty"`
 }
 
 type CloseNotice struct {
@@ -63,6 +80,7 @@ type Config struct {
 	CollectorURL          string
 	CollectorTLS          *tls.Config
 	Resources             []Resource
+	Device                DeviceMetadata
 	Traces                trace.TracerProvider
 	Metrics               metric.MeterProvider
 	Credential            *session.Credential
@@ -78,9 +96,10 @@ type Config struct {
 }
 
 type resource struct {
-	id       string
-	address  string
-	probeURL string
+	id         string
+	address    string
+	probeURL   string
+	displayURL string
 }
 
 type routeTable struct {
@@ -107,6 +126,7 @@ type Runtime struct {
 	telemetry           atomic.Pointer[telemetrySink]
 	connected           atomic.Bool
 	readinessV2         atomic.Bool
+	displayURLSupported atomic.Bool
 	transport           *http.Transport
 	proxyTransport      http.RoundTripper
 	probeTransport      *http.Transport
@@ -121,6 +141,7 @@ type Runtime struct {
 	probeRoundTimeout   time.Duration
 	maxConcurrentProbes int
 	bodyIdleTimeout     time.Duration
+	device              DeviceMetadata
 	now                 func() time.Time
 	configMu            sync.Mutex
 	configChanged       chan struct{}
@@ -208,6 +229,7 @@ func NewWithConfig(cfg Config) (*Runtime, error) {
 		probeRoundTimeout:   probeRoundTimeout,
 		maxConcurrentProbes: maxConcurrentProbes,
 		bodyIdleTimeout:     bodyIdleTimeout,
+		device:              cfg.Device,
 		now:                 nowFn,
 		configChanged:       make(chan struct{}),
 	}
@@ -337,17 +359,56 @@ func (rt *Runtime) buildRouteTable(resources []Resource, version uint64) (*route
 				proxyError(w, "upstream_unavailable")
 			},
 		}
+		displayURL, err := resolveDisplayURL(target, entry.DisplayURL)
+		if err != nil {
+			return nil, err
+		}
 		table.byID[entry.ID] = proxy
 		table.resources = append(table.resources, resource{
-			id:       entry.ID,
-			address:  net.JoinHostPort(target.Hostname(), port),
-			probeURL: probeURL,
+			id:         entry.ID,
+			address:    net.JoinHostPort(target.Hostname(), port),
+			probeURL:   probeURL,
+			displayURL: displayURL,
 		})
 	}
-	if err := validateReportCapacity(table.resources); err != nil {
+	if err := validateReportCapacity(table.resources, rt.reportDevice()); err != nil {
 		return nil, err
 	}
 	return table, nil
+}
+
+// resolveDisplayURL returns a display-only scheme://host[:port] label per ADR-0008.
+// It strips paths from the local target URL and rejects credentials, paths, queries,
+// fragments, or unsupported schemes so secrets and sensitive paths are never reported.
+func resolveDisplayURL(target *url.URL, explicit string) (string, error) {
+	if explicit == "" {
+		derived := target.Scheme + "://" + target.Host
+		if len(derived) > maxDisplayURLLength || !displayURLPattern.MatchString(derived) {
+			return "", errors.New("invalid derived resource display_url")
+		}
+		return derived, nil
+	}
+	if len(explicit) > maxDisplayURLLength || !displayURLPattern.MatchString(explicit) {
+		return "", errors.New("invalid resource display_url")
+	}
+	parsed, err := url.Parse(explicit)
+	if err != nil || parsed.Hostname() == "" || parsed.User != nil ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Path != "" || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
+		return "", errors.New("invalid resource display_url")
+	}
+	if _, err := parseValidPort(parsed); err != nil {
+		return "", errors.New("invalid resource display_url")
+	}
+	return explicit, nil
+}
+
+func (rt *Runtime) reportDevice() *DeviceMetadata {
+	if rt.device.isEmpty() {
+		return nil
+	}
+	d := rt.device
+	return &d
 }
 
 func resolveHealthProbeURL(base *url.URL, healthPath string) (string, error) {

@@ -17,6 +17,7 @@ import (
 const (
 	capabilitiesHeader       = "X-Matrica-Capabilities"
 	readinessCapability      = "resource.readiness.v1"
+	displayURLCapability     = "resource.display_url.v1"
 	maxAssignmentFrameBytes  = 65536
 	readinessSampleInterval  = 15 * time.Second
 	readinessSampleFreshness = 45 * time.Second
@@ -54,13 +55,29 @@ func readinessNegotiated(h http.Header) bool {
 	return false
 }
 
+// displayURLNegotiated reports whether the Gateway 101 response confirms
+// support for display_url on resource.readiness.v1 reports.
+func displayURLNegotiated(h http.Header) bool {
+	for _, value := range h.Values(capabilitiesHeader) {
+		for _, token := range strings.Split(value, ",") {
+			parts := strings.Split(token, ";")
+			if strings.TrimSpace(parts[0]) == displayURLCapability {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 type readinessReport struct {
-	Kind               string `json:"kind"`
-	EventID            string `json:"event_id"`
-	ResourceID         string `json:"resource_id"`
-	AssignmentRevision string `json:"assignment_revision"`
-	SampledAt          string `json:"sampled_at"`
-	Status             string `json:"status"`
+	Kind               string          `json:"kind"`
+	EventID            string          `json:"event_id"`
+	ResourceID         string          `json:"resource_id"`
+	AssignmentRevision string          `json:"assignment_revision"`
+	SampledAt          string          `json:"sampled_at"`
+	Status             string          `json:"status"`
+	DisplayURL         string          `json:"display_url,omitempty"`
+	Device             *DeviceMetadata `json:"device,omitempty"`
 }
 
 type readinessInbound struct {
@@ -194,12 +211,20 @@ func (p *probes) reportV2(ctx context.Context, conn net.Conn, releaseSlot func()
 				if cur, ok := pending[h.ID]; ok && !at.After(cur.sampledAt) {
 					continue
 				}
+				displayURL := ""
+				var device *DeviceMetadata
+				if p.displayURLSupported {
+					displayURL = h.DisplayURL
+					device = latest.Device
+				}
 				pending[h.ID] = &pendingSample{
 					sampledAt: at,
 					nextSend:  now,
 					report: readinessReport{
 						Kind: kindReadinessReport, EventID: newEventID(), ResourceID: h.ID,
 						AssignmentRevision: h.AssignmentRevision, SampledAt: at.Format(time.RFC3339), Status: h.Status,
+						DisplayURL: displayURL,
+						Device:     device,
 					},
 				}
 			}

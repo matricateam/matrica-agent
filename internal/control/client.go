@@ -32,8 +32,10 @@ const (
 // Device is display information only. The Control Plane never derives node
 // identity from it.
 type Device struct {
-	Hostname string `json:"hostname"`
-	OS       string `json:"os"`
+	Hostname     string `json:"hostname"`
+	OS           string `json:"os"`
+	Arch         string `json:"arch,omitempty"`
+	AgentVersion string `json:"agent_version,omitempty"`
 }
 
 // Credential is the device credential issued by Join, Claim or Recover.
@@ -110,8 +112,9 @@ func (e *APIError) Definitive() bool {
 
 // Client calls the Agent-facing operations of the Control Plane.
 type Client struct {
-	base *url.URL
-	http *http.Client
+	base                   *url.URL
+	http                   *http.Client
+	SupportsDeviceMetadata bool
 }
 
 // New returns a client for baseURL. HTTPS is required except for a loopback
@@ -163,9 +166,19 @@ func (c *Client) endpoint(segments ...string) string {
 	return u.String()
 }
 
+func (c *Client) enrollmentDevice(device Device) Device {
+	if c.SupportsDeviceMetadata {
+		return device
+	}
+	return Device{
+		Hostname: device.Hostname,
+		OS:       device.OS,
+	}
+}
+
 // Join consumes a one-time enrollment token (JoinWithToken).
 func (c *Client) Join(ctx context.Context, enrollmentToken string, device Device) (Credential, error) {
-	body := map[string]interface{}{"enrollment_token": enrollmentToken, "device": device}
+	body := map[string]interface{}{"enrollment_token": enrollmentToken, "device": c.enrollmentDevice(device)}
 	var cred Credential
 	err := c.do(ctx, "JoinWithToken", http.MethodPost, c.endpoint("agent", "v1", "enrollments", "join"), "", body, http.StatusCreated, &cred)
 	if err == nil {
@@ -177,7 +190,7 @@ func (c *Client) Join(ctx context.Context, enrollmentToken string, device Device
 // Start begins a platform-approval enrollment (StartEnrollment).
 // mode is "headless" or "manual".
 func (c *Client) Start(ctx context.Context, mode string, device Device) (Pending, error) {
-	body := map[string]interface{}{"mode": mode, "device": device}
+	body := map[string]interface{}{"mode": mode, "device": c.enrollmentDevice(device)}
 	var p Pending
 	err := c.do(ctx, "StartEnrollment", http.MethodPost, c.endpoint("agent", "v1", "enrollments"), "", body, http.StatusCreated, &p)
 	if err == nil && (p.EnrollmentID == "" || p.ClaimProof == "" || p.PairingCode == "") {

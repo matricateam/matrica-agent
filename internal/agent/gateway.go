@@ -135,6 +135,7 @@ func runWithGatewayConfig(ctx context.Context, gateway string, credential Device
 	headers.Set(capabilitiesHeader, readinessCapability+";max_assignment_frame_bytes="+strconv.Itoa(maxAssignmentFrameBytes))
 	headers.Set("X-Matrica-Credential-Id", credential.ID)
 	headers.Set("Authorization", "Bearer "+credential.Secret)
+	setDeviceMetadataHeaders(headers, cfg.Device)
 	origin.Path = "/_matrica/agent/v1/tunnel"
 
 	loopCtx := runCtx
@@ -193,7 +194,27 @@ func runWithGatewayConfig(ctx context.Context, gateway string, credential Device
 	return nil
 }
 
-const tunnelSubprotocol = "matrica-tunnel.v1"
+const (
+	tunnelSubprotocol    = "matrica-tunnel.v1"
+	deviceHostnameHeader = "X-Matrica-Device-Hostname"
+	deviceOSHeader       = "X-Matrica-Device-OS"
+	deviceArchHeader     = "X-Matrica-Device-Arch"
+	agentVersionHeader   = "X-Matrica-Agent-Version"
+)
+
+func setDeviceMetadataHeaders(headers http.Header, device DeviceMetadata) {
+	set := func(name, value string) {
+		value = strings.TrimSpace(value)
+		if value == "" || strings.ContainsAny(value, "\r\n") {
+			return
+		}
+		headers.Set(name, value)
+	}
+	set(deviceHostnameHeader, device.Hostname)
+	set(deviceOSHeader, device.OS)
+	set(deviceArchHeader, device.Arch)
+	set(agentVersionHeader, device.AgentVersion)
+}
 
 func (rt *Runtime) connect(ctx context.Context, endpoint string, client *http.Client, headers http.Header, credSession *session.Credential) (time.Duration, error) {
 	if !credSession.CanAttempt(time.Now()) {
@@ -263,6 +284,8 @@ func (rt *Runtime) connect(ctx context.Context, endpoint string, client *http.Cl
 
 	rt.readinessV2.Store(readinessNegotiated(response.Header))
 	defer rt.readinessV2.Store(false)
+	rt.displayURLSupported.Store(displayURLNegotiated(response.Header))
+	defer rt.displayURLSupported.Store(false)
 	err = rt.Serve(sessionCtx, mux)
 	var notice *TunnelClose
 	if errors.As(err, &notice) {
