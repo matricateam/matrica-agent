@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -93,6 +94,7 @@ func runWithGatewayConfig(ctx context.Context, gateway string, credential Device
 	client := &http.Client{Transport: transport, CheckRedirect: refuseRedirect}
 	headers := make(http.Header)
 	headers.Set("X-Matrica-Protocol-Version", "1")
+	headers.Set(capabilitiesHeader, readinessCapability+";max_assignment_frame_bytes="+strconv.Itoa(maxAssignmentFrameBytes))
 	headers.Set("X-Matrica-Credential-Id", credential.ID)
 	headers.Set("Authorization", "Bearer "+credential.Secret)
 	origin.Path = "/_matrica/agent/v1/tunnel"
@@ -218,6 +220,8 @@ func (rt *Runtime) connect(ctx context.Context, endpoint string, client *http.Cl
 	}
 	defer mux.Close()
 
+	rt.readinessV2.Store(readinessNegotiated(response.Header))
+	defer rt.readinessV2.Store(false)
 	err = rt.Serve(sessionCtx, mux)
 	var notice *TunnelClose
 	if errors.As(err, &notice) {

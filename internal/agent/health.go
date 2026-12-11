@@ -56,6 +56,10 @@ type probes struct {
 	changed          chan struct{}
 	done             chan struct{}
 	snapshotInterval time.Duration
+	now              func() time.Time
+	// v2 selects the resource.readiness.v1 control protocol negotiated for
+	// this tunnel session. It is fixed for the lifetime of the session.
+	v2 bool
 }
 
 func validateReportCapacity(resources []resource) error {
@@ -87,6 +91,8 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 		changed:          make(chan struct{}),
 		done:             make(chan struct{}),
 		snapshotInterval: rt.snapshotInterval,
+		now:              rt.now,
+		v2:               rt.readinessV2.Load(),
 	}
 	go func() {
 		defer close(p.done)
@@ -282,6 +288,10 @@ func (p *probes) update(report healthReport, configVersion uint64) {
 }
 
 func (p *probes) report(ctx context.Context, conn net.Conn, releaseSlot func(), onNotice func(CloseNotice)) {
+	if p.v2 {
+		p.reportV2(ctx, conn, releaseSlot, onNotice)
+		return
+	}
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
