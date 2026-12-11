@@ -62,9 +62,16 @@ type probes struct {
 	// this tunnel session. It is fixed for the lifetime of the session.
 	v2 bool
 
-	synced      bool
-	assignments map[string]string
-	assignCh    chan struct{}
+	synced           bool
+	assignmentUpdate uint64
+	assignments      map[string]probeAssignment
+	assignCh         chan struct{}
+}
+
+type probeAssignment struct {
+	revision string
+	// membership identifies an uninterrupted presence in the assignment lists.
+	membership uint64
 }
 
 func validateReportCapacity(resources []resource) error {
@@ -123,7 +130,7 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 		}
 
 		type revisionBinding struct {
-			revision string
+			probeAssignment
 			probeURL string
 		}
 		type probeStamp struct {
@@ -148,7 +155,7 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 			}
 
 			var assignCh <-chan struct{}
-			var activeAssignments map[string]string
+			var activeAssignments map[string]probeAssignment
 			if p.v2 {
 				var synced bool
 				synced, activeAssignments, assignCh = p.assignmentSnapshot()
@@ -187,20 +194,25 @@ func (rt *Runtime) startProbes(ctx context.Context) *probes {
 				if !p.v2 {
 					return "", true
 				}
-				assignRev, ok := activeAssignments[entry.id]
+				assignment, ok := activeAssignments[entry.id]
 				if !ok {
 					return "", false
 				}
 				if prev, exists := boundByID[entry.id]; exists {
-					revisionChanged := prev.revision != assignRev
-					targetChanged := prev.probeURL != entry.probeURL
-					// Keep the last matched pair until both sides of the change arrive.
-					if revisionChanged != targetChanged {
-						return "", false
+					if prev.membership != assignment.membership {
+						delete(lastByID, entry.id)
+						delete(probedByID, entry.id)
+					} else {
+						revisionChanged := prev.revision != assignment.revision
+						targetChanged := prev.probeURL != entry.probeURL
+						// Keep the last matched pair until both sides of the change arrive.
+						if revisionChanged != targetChanged {
+							return "", false
+						}
 					}
 				}
-				boundByID[entry.id] = revisionBinding{revision: assignRev, probeURL: entry.probeURL}
-				return assignRev, true
+				boundByID[entry.id] = revisionBinding{probeAssignment: assignment, probeURL: entry.probeURL}
+				return assignment.revision, true
 			}
 
 			var started []probeStamp
@@ -423,13 +435,24 @@ func (p *probes) update(report healthReport, configVersion uint64) {
 func (p *probes) setAssignments(synced bool, next map[string]string) {
 	p.mu.Lock()
 	p.synced = synced
-	p.assignments = next
+	if synced {
+		p.assignmentUpdate++
+		assignments := make(map[string]probeAssignment, len(next))
+		for id, revision := range next {
+			membership := p.assignmentUpdate
+			if prev, ok := p.assignments[id]; ok {
+				membership = prev.membership
+			}
+			assignments[id] = probeAssignment{revision: revision, membership: membership}
+		}
+		p.assignments = assignments
+	}
 	close(p.assignCh)
 	p.assignCh = make(chan struct{})
 	p.mu.Unlock()
 }
 
-func (p *probes) assignmentSnapshot() (bool, map[string]string, <-chan struct{}) {
+func (p *probes) assignmentSnapshot() (bool, map[string]probeAssignment, <-chan struct{}) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.synced, p.assignments, p.assignCh

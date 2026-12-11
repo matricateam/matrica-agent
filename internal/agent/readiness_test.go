@@ -157,6 +157,42 @@ func TestReadinessV2LifecycleAndRetry(t *testing.T) {
 		}
 	}
 
+	// Withdraw the assignment while keeping both the local target and tunnel.
+	if _, err := ctrl.Write([]byte(`{"kind":"resource.readiness.assignments.v1","assignments":[]}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	_ = ctrl.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
+	if line, err := reader.ReadString('\n'); err == nil {
+		t.Fatalf("unexpected report after assignment removal: %s", line)
+	} else if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
+		t.Fatalf("waiting after assignment removal: %v", err)
+	}
+	probesAfterRemoval := probeCount.Load()
+	_ = ctrl.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
+	if line, err := reader.ReadString('\n'); err == nil {
+		t.Fatalf("unexpected report while unassigned: %s", line)
+	} else if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
+		t.Fatalf("waiting while unassigned: %v", err)
+	}
+	if got := probeCount.Load(); got != probesAfterRemoval {
+		t.Fatalf("probes continued while unassigned: before=%d after=%d", probesAfterRemoval, got)
+	}
+
+	// Reassign the same URL on the same control connection.
+	_ = ctrl.SetReadDeadline(time.Now().Add(time.Second))
+	nowUnix.Add(1)
+	healthStatus.Store(http.StatusOK)
+	if _, err := ctrl.Write([]byte(`{"kind":"resource.readiness.assignments.v1","assignments":[{"resource_id":"res_api_01","assignment_revision":"ra_19"}]}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	reassigned := readReport()
+	if reassigned.ResourceID != "res_api_01" || reassigned.AssignmentRevision != "ra_19" || reassigned.Status != "ready" {
+		t.Fatalf("unexpected report for reassigned target: %+v", reassigned)
+	}
+	if got := probeCount.Load(); got <= probesAfterRemoval {
+		t.Fatalf("no new probe after reassignment: before=%d after=%d", probesAfterRemoval, got)
+	}
+
 	cancel()
 	<-done
 }
