@@ -225,3 +225,17 @@ func TestHandshakeAndPeriodicReportIncludeDeviceMetadataAndDisplayURL(t *testing
 	cancel()
 	<-done
 }
+
+func TestDisplayURLNegotiated(t *testing.T) {
+	hLegacy := http.Header{}
+	hLegacy.Set(capabilitiesHeader, readinessCapability+";max_assignment_frame_bytes=65536")
+	if displayURLNegotiated(hLegacy) {
+		t.Fatal("expected displayURLNegotiated=false for readiness-only capability header")
+	}
+
+	hExtended := http.Header{}
+	hExtended.Set(capabilitiesHeader, readinessCapability+";max_assignment_frame_bytes=65536, "+displayURLCapability)
+	if !displayURLNegotiated(hExtended) {
+		t.Fatal("expected displayURLNegotiated=true when resource.display_url.v1 is advertised")
+	}
+}

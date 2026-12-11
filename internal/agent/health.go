@@ -62,7 +62,8 @@ type probes struct {
 	now              func() time.Time
 	// v2 selects the resource.readiness.v1 control protocol negotiated for
 	// this tunnel session. It is fixed for the lifetime of the session.
-	v2 bool
+	v2                  bool
+	displayURLSupported bool
 
 	synced           bool
 	assignmentUpdate uint64
@@ -111,12 +112,13 @@ func (rt *Runtime) effectiveProbeInterval(v2 bool) time.Duration {
 
 func (rt *Runtime) startProbes(ctx context.Context) *probes {
 	p := &probes{
-		changed:          make(chan struct{}),
-		done:             make(chan struct{}),
-		snapshotInterval: rt.snapshotInterval,
-		now:              rt.now,
-		v2:               rt.readinessV2.Load(),
-		assignCh:         make(chan struct{}),
+		changed:             make(chan struct{}),
+		done:                make(chan struct{}),
+		snapshotInterval:    rt.snapshotInterval,
+		now:                 rt.now,
+		v2:                  rt.readinessV2.Load(),
+		displayURLSupported: rt.displayURLSupported.Load(),
+		assignCh:            make(chan struct{}),
 	}
 	go func() {
 		defer close(p.done)

@@ -126,6 +126,7 @@ type Runtime struct {
 	telemetry           atomic.Pointer[telemetrySink]
 	connected           atomic.Bool
 	readinessV2         atomic.Bool
+	displayURLSupported atomic.Bool
 	transport           *http.Transport
 	proxyTransport      http.RoundTripper
 	probeTransport      *http.Transport

@@ -284,6 +284,8 @@ func (rt *Runtime) connect(ctx context.Context, endpoint string, client *http.Cl
 
 	rt.readinessV2.Store(readinessNegotiated(response.Header))
 	defer rt.readinessV2.Store(false)
+	rt.displayURLSupported.Store(displayURLNegotiated(response.Header))
+	defer rt.displayURLSupported.Store(false)
 	err = rt.Serve(sessionCtx, mux)
 	var notice *TunnelClose
 	if errors.As(err, &notice) {
