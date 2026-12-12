@@ -1,4 +1,4 @@
-// Command matrica-agent enrolls a Linux device, runs its Gateway tunnel,
+// Command matrica-agent enrolls a device, runs its Gateway tunnel,
 // and recovers the same node after its credential expires or is revoked.
 //
 // Tokens are read from standard input, never from arguments, so they do
@@ -27,6 +27,7 @@ import (
 
 // version is overridden at build time with -ldflags "-X main.version=...".
 var version = "dev"
+var revision = "unknown"
 
 func agentVersion() string {
 	if v := strings.TrimSpace(version); v != "" && v != "dev" {
@@ -45,6 +46,7 @@ const usage = `استفاده:
   matrica-agent recover [--node NODE_ID] [--control URL] [--config-dir DIR]
   matrica-agent status [--config-dir DIR]
   matrica-agent run [--gateway URL] [--resources FILE] [--config-dir DIR]
+  matrica-agent version
 
 بدون --approval، توکن ثبت از ورودی استاندارد خوانده می‌شود.
 --node فقط وقتی لازم است که اعتباری روی این دستگاه ذخیره نشده باشد؛
@@ -65,6 +67,10 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return 2
 	}
 	cmd, args := args[0], args[1:]
+	if cmd == "version" && len(args) == 0 {
+		fmt.Fprintf(stdout, "matrica-agent %s (%s) %s/%s\n", agentVersion(), revision, runtime.GOOS, runtime.GOARCH)
+		return 0
+	}
 	if cmd == "run" {
 		return runTunnel(ctx, args, stderr, now)
 	}

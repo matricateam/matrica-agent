@@ -1,0 +1,65 @@
+name: Native Agent
+
+on:
+  pull_request:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.11'
+      - run: go test ./...
+      - name: Build and verify native artifacts
+        env:
+          OUTPUT_DIR: ${{ runner.temp }}/native
+        run: |
+          version="dev-${GITHUB_SHA:0:12}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version="$GITHUB_REF_NAME"
+          fi
+          bash scripts/build-native.sh "$version" "$OUTPUT_DIR"
+          cd "$OUTPUT_DIR"
+          sha256sum --check SHA256SUMS
+          "./matrica-agent-$version-linux-amd64" version | grep -Fx "matrica-agent $version ($GITHUB_SHA) linux/amd64"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-agent
+          path: ${{ runner.temp }}/native
+          if-no-files-found: error
+
+  windows-test:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.11'
+      - run: go test ./...
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [build, windows-test]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-agent
+          path: native
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd native
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes ./*
