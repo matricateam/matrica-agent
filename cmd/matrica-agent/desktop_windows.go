@@ -22,6 +22,10 @@ func init() {
 }
 
 func runDesktop(args []string) int {
+	return runDesktopWindow(args, nil)
+}
+
+func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func(), func())) int {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -29,12 +33,13 @@ func runDesktop(args []string) int {
 	flags := flag.NewFlagSet(title, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	configDir := flags.String("config-dir", "", "پوشهٔ داده")
+	resourceFile := flags.String("resources", "", "مسیر فایل Resource")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 		if !errors.Is(err, flag.ErrHelp) {
-			walk.MsgBox(nil, title, "پارامتر پذیرفته‌شده: --config-dir DIR", walk.MsgBoxIconError)
+			walk.MsgBox(nil, title, "پارامترهای پذیرفته‌شده: --config-dir DIR، --resources FILE", walk.MsgBoxIconError)
 			return 2
 		}
-		walk.MsgBox(nil, title, "برای انتخاب مسیر داده از --config-dir DIR استفاده کنید.", walk.MsgBoxIconInformation)
+		walk.MsgBox(nil, title, "برای انتخاب مسیر داده یا فایل Resource از --config-dir DIR و --resources FILE استفاده کنید.", walk.MsgBoxIconInformation)
 		return 0
 	}
 	store, err := credentialStore(*configDir)
@@ -90,6 +95,9 @@ func runDesktop(args []string) int {
 		}
 		refresh()
 	}
+	startTunnel := func() { act("start") }
+	stopTunnel := func() { act("stop") }
+	exitWindow := func() { _ = window.Close() }
 	browseResources := func() {
 		dialog := walk.FileDialog{Title: "انتخاب فایل Resource", Filter: "JSON (*.json)|*.json|All files (*.*)|*.*", FilePath: resource.Text()}
 		if selected, err := dialog.ShowOpen(window); err == nil && selected {
@@ -110,10 +118,10 @@ func runDesktop(args []string) int {
 				gui.Label{Text: "نشانی Gateway"}, gui.LineEdit{AssignTo: &gateway, Text: os.Getenv("MATRICA_GATEWAY_URL"), CueBanner: "https://agent.example.test"},
 				gui.Label{Text: "فایل Resource (اختیاری)"},
 				gui.Composite{Layout: gui.HBox{MarginsZero: true}, Children: []gui.Widget{
-					gui.LineEdit{AssignTo: &resource}, gui.PushButton{Text: "انتخاب فایل…", OnClicked: browseResources},
+					gui.LineEdit{AssignTo: &resource, Text: *resourceFile}, gui.PushButton{Text: "انتخاب فایل…", OnClicked: browseResources},
 				}},
-				gui.PushButton{AssignTo: &start, Text: "شروع", OnClicked: func() { act("start") }},
-				gui.PushButton{AssignTo: &stop, Text: "توقف", OnClicked: func() { act("stop") }},
+				gui.PushButton{AssignTo: &start, Text: "شروع", OnClicked: startTunnel},
+				gui.PushButton{AssignTo: &stop, Text: "توقف", OnClicked: stopTunnel},
 			}},
 			gui.GroupBox{Title: "ثبت یا بازیابی دستگاه", Layout: gui.Grid{Columns: 2}, Children: []gui.Widget{
 				gui.Label{Text: "نشانی Control Plane"}, gui.LineEdit{AssignTo: &control, Text: os.Getenv("MATRICA_CONTROL_URL"), CueBanner: "https://control.example.test"},
@@ -125,7 +133,7 @@ func runDesktop(args []string) int {
 			gui.Label{AssignTo: &message, Text: " ", MinSize: gui.Size{Height: 25}},
 			gui.VSpacer{},
 			gui.Composite{Layout: gui.HBox{MarginsZero: true}, Children: []gui.Widget{
-				gui.HSpacer{}, gui.PushButton{AssignTo: &exit, Text: "خروج (Exit)", OnClicked: func() { _ = window.Close() }},
+				gui.HSpacer{}, gui.PushButton{AssignTo: &exit, Text: "خروج (Exit)", OnClicked: exitWindow},
 			}},
 		},
 	}
@@ -170,6 +178,9 @@ func runDesktop(args []string) int {
 			}
 		}
 	}()
+	if ready != nil {
+		ready(window, startTunnel, stopTunnel, exitWindow)
+	}
 	return window.Run()
 }
 
