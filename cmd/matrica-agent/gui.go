@@ -38,6 +38,11 @@ type guiSettings struct {
 	Control, Gateway, Resources string
 }
 
+type guiView struct {
+	guiSettings
+	Path, Dir, Node, Credential, Operation, Message string
+}
+
 type agentGUI struct {
 	ctx       context.Context
 	now       func() time.Time
@@ -49,6 +54,7 @@ type agentGUI struct {
 	operation string
 	message   string
 	stop      context.CancelFunc
+	done      chan struct{}
 }
 
 func runGUI(ctx context.Context, args []string, stdout, stderr io.Writer, now func() time.Time) int {
@@ -170,11 +176,13 @@ func (g *agentGUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *agentGUI) show(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = guiTemplate.Execute(w, g.view())
+}
+
+func (g *agentGUI) view() guiView {
 	g.mu.Lock()
-	view := struct {
-		guiSettings
-		Path, Dir, Node, Credential, Operation, Message string
-	}{guiSettings: g.settings, Path: g.path, Dir: g.store.Dir, Operation: g.operation, Message: g.message}
+	view := guiView{guiSettings: g.settings, Path: g.path, Dir: g.store.Dir, Operation: g.operation, Message: g.message}
 	g.mu.Unlock()
 	record, err := g.store.Load()
 	switch {
@@ -190,12 +198,16 @@ func (g *agentGUI) show(w http.ResponseWriter) {
 			view.Credential = "اعتبار محلی منقضی شده"
 		}
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = guiTemplate.Execute(w, view)
+	return view
 }
 
 func (g *agentGUI) act(r *http.Request) bool {
-	action := r.PostFormValue("action")
+	return g.apply(r.PostFormValue("action"), guiSettings{
+		Control: r.PostFormValue("control"), Gateway: r.PostFormValue("gateway"), Resources: r.PostFormValue("resources"),
+	}, r.PostFormValue("token"), r.PostFormValue("node"))
+}
+
+func (g *agentGUI) apply(action string, settings guiSettings, token, node string) bool {
 	switch action {
 	case "start", "stop", "enroll", "recover":
 	default:
@@ -214,9 +226,9 @@ func (g *agentGUI) act(r *http.Request) bool {
 		return true
 	}
 	g.settings = guiSettings{
-		Control:   strings.TrimSpace(r.PostFormValue("control")),
-		Gateway:   strings.TrimSpace(r.PostFormValue("gateway")),
-		Resources: strings.TrimSpace(r.PostFormValue("resources")),
+		Control:   strings.TrimSpace(settings.Control),
+		Gateway:   strings.TrimSpace(settings.Gateway),
+		Resources: strings.TrimSpace(settings.Resources),
 	}
 	args := []string{action, "--config-dir", g.store.Dir}
 	g.message = ""
@@ -227,20 +239,22 @@ func (g *agentGUI) act(r *http.Request) bool {
 		}
 		ctx, cancel := context.WithCancel(g.ctx)
 		g.stop, g.operation = cancel, "running"
+		g.done = make(chan struct{})
 		go g.execute(ctx, cancel, []string{"run", "--config-dir", g.store.Dir, "--gateway", g.settings.Gateway, "--resources", g.settings.Resources}, "")
 		return true
 	}
-	token := strings.TrimSpace(r.PostFormValue("token"))
+	token = strings.TrimSpace(token)
 	if g.settings.Control == "" || token == "" || strings.ContainsAny(token, "\r\n") {
 		g.message = "نشانی Control و توکن یک‌خطی را وارد کنید."
 		return true
 	}
 	args = append(args, "--control", g.settings.Control)
 	if action == "recover" {
-		args = append(args, "--node", strings.TrimSpace(r.PostFormValue("node")))
+		args = append(args, "--node", strings.TrimSpace(node))
 	}
 	ctx, cancel := context.WithTimeout(g.ctx, 25*time.Second)
 	g.operation = "enrolling"
+	g.done = make(chan struct{})
 	go g.execute(ctx, cancel, args, token)
 	return true
 }
@@ -251,6 +265,8 @@ func (g *agentGUI) execute(ctx context.Context, cancel context.CancelFunc, args 
 	code := run(ctx, args, strings.NewReader(token+"\n"), &stdout, &stderr, g.now)
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	close(g.done)
+	g.done = nil
 	g.operation, g.stop = "", nil
 	if code == 0 && args[0] == "run" {
 		g.message = "Agent متوقف شد."
@@ -264,4 +280,10 @@ func (g *agentGUI) execute(ctx context.Context, cancel context.CancelFunc, args 
 		message = strings.ReplaceAll(message, token, "•••")
 	}
 	g.message = strings.TrimSpace(message)
+}
+
+func (g *agentGUI) pending() <-chan struct{} {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.done
 }

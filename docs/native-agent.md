@@ -8,7 +8,7 @@
 
 ## دریافت و اعتبارسنجی
 
-پنج فایل اجرایی، `BUILDINFO` و `SHA256SUMS` از یک checkout ساخته می‌شوند. گردش کار Native Agent روی PR ساخت را بررسی می‌کند. پس از ادغام، تگ نسخهٔ `vX.Y.Z` روی کامیت موردنظر انتشار GitHub را می‌سازد. برای ساخت محلی با Go 1.25.11، از checkout تمیز دستور `bash scripts/build-native.sh vX.Y.Z /path/outside/checkout` را اجرا کنید.
+خروجی‌های خط فرمان و دسکتاپ، `BUILDINFO` و `SHA256SUMS` از یک checkout ساخته می‌شوند. گردش کار Native Agent روی PR ساخت را بررسی می‌کند. پس از ادغام، تگ نسخهٔ `vX.Y.Z` روی کامیت موردنظر انتشار GitHub را می‌سازد. برای ساخت محلی با Go 1.25.11، از checkout تمیز دستور `bash scripts/build-native.sh vX.Y.Z /path/outside/checkout` را اجرا کنید.
 
 در Linux و Termux، فایل مقصد را در همان پوشهٔ `SHA256SUMS` بگذارید و `sha256sum --ignore-missing -c SHA256SUMS` را اجرا کنید. در PowerShell با `Get-FileHash -Algorithm SHA256 .\matrica-agent-vX.Y.Z-windows-amd64.exe` هش را بگیرید و با سطر همان فایل مقایسه کنید. خروجی `matrica-agent version` باید نسخه، SHA کامل کامیت و مقصد ساخت را نشان دهد.
 
@@ -25,7 +25,13 @@ matrica-agent recover --config-dir DIR --control https://control.example.test
 
 توکن ثبت یا بازیابی را هنگام پرسش ترمینال وارد کنید. برای بازیابی، ابتدا Agent را متوقف کنید و از داشبورد توکن همان Node را بگیرید. اگر دادهٔ قبلی از دست رفته است، شناسهٔ همان Node را با `--node` بدهید. هنگام ارتقا فقط فایل اجرایی را جایگزین کنید. پس از اجرا با `status` شناسهٔ محلی و در داشبورد اتصال همان دستگاه را بررسی کنید. فایل `credential.json` و محتوای آن را در مخزن، پوشهٔ اشتراکی یا شواهد آزمون نگذارید.
 
-## رابط محلی Windows و Linux
+## برنامهٔ دسکتاپ Windows
+
+نسخهٔ `windows-desktop-amd64.exe` یا `windows-desktop-arm64.exe` مناسب دستگاه را پس از بررسی SHA-256 باز کنید. برنامه با دوبار کلیک در پنجرهٔ خودش اجرا می‌شود. از همان مسیر پیش‌فرض رابط محلی و CLI استفاده می‌کند. برای دادهٔ موجود در مسیر اختصاصی، برنامه را یک بار با `--config-dir DIR` اجرا کنید یا همین آرگومان را در میان‌بر Windows بگذارید.
+
+در پنجره می‌توانید دستگاه را ثبت یا بازیابی کنید، فایل Resource را انتخاب کنید و Tunnel را شروع یا متوقف کنید. «خروج (Exit)» و دکمهٔ بستن پنجره ابتدا Tunnel همان نشست را متوقف می‌کنند. برای تأیید اتصال دستگاه، داشبورد را بررسی کنید.
+
+## رابط مرورگر محلی Windows و Linux
 
 برای اجرای رابط، در Linux فرمان `matrica-agent gui --config-dir DIR` و در Windows فرمان `.\matrica-agent.exe gui --config-dir DIR` را اجرا کنید. همان `DIR` نصب را بدهید. اگر مرورگر خودکار باز نشد، نشانی چاپ‌شده را در مرورگر همان دستگاه باز کنید.
 
