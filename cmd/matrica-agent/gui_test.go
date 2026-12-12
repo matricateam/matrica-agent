@@ -1,0 +1,165 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/matricateam/matrica-agent/internal/credstore"
+)
+
+func TestGUIEnrollmentAndRequestIsolation(t *testing.T) {
+	const token = "enr_gui_fixture"
+	const secret = "dc_gui_fixture"
+	now := time.Now().UTC()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Token string `json:"enrollment_token"`
+		}
+		if r.URL.Path != "/agent/v1/enrollments/join" || json.NewDecoder(r.Body).Decode(&request) != nil || request.Token != token {
+			t.Error("unexpected enrollment request")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = fmt.Fprintf(w, `{"node_id":"node_gui","credential_id":"cred_gui","credential_secret":%q,"issued_at":%q,"expires_at":%q}`,
+			secret, now.Format(time.RFC3339), now.Add(time.Hour).Format(time.RFC3339))
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	gui := &agentGUI{
+		ctx: ctx, now: time.Now, store: &credstore.Store{Dir: t.TempDir()},
+		host: "127.0.0.1:8080", path: "/test-key/",
+	}
+	form := url.Values{"control": {server.URL}, "token": {token}, "action": {"enroll"}}
+	post := func(host, path, origin string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "http://"+host+path, strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.Header.Set("Origin", origin)
+		w := httptest.NewRecorder()
+		gui.ServeHTTP(w, r)
+		return w
+	}
+	localOrigin := "http://" + gui.host
+	if got := post(gui.host, gui.path, "https://other.example").Code; got != http.StatusForbidden {
+		t.Fatalf("cross-origin response = %d", got)
+	}
+	if got := post("other.example", gui.path, localOrigin).Code; got != http.StatusNotFound {
+		t.Fatalf("foreign Host response = %d", got)
+	}
+	if got := post(gui.host, "/", localOrigin).Code; got != http.StatusNotFound {
+		t.Fatalf("wrong path response = %d", got)
+	}
+	response := post(gui.host, gui.path, localOrigin)
+	if response.Code != http.StatusSeeOther || response.Header().Get("Location") != gui.path {
+		t.Fatalf("enrollment form response = %d, redirect = %q", response.Code, response.Header().Get("Location"))
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		gui.mu.Lock()
+		busy := gui.operation != ""
+		gui.mu.Unlock()
+		if !busy || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	w := httptest.NewRecorder()
+	gui.ServeHTTP(w, httptest.NewRequest(http.MethodGet, localOrigin+gui.path, nil))
+	page := w.Body.String()
+	if w.Code != http.StatusOK || !strings.Contains(page, "<code>node_gui</code>") {
+		t.Fatal("local page did not show the enrolled node")
+	}
+	if strings.Contains(page, token) || strings.Contains(page, secret) || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("local page could expose or cache credentials")
+	}
+}
+
+func TestGUITunnelStartAndStop(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	expires := time.Now().Add(time.Hour)
+	store := &credstore.Store{Dir: t.TempDir()}
+	if err := store.Save(credstore.Record{
+		NodeID: "node_gui", CredentialID: "cred_gui", Secret: "dc_gui_fixture",
+		IssuedAt: time.Now(), ExpiresAt: expires,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	connected := make(chan struct{}, 1)
+	gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/_matrica/agent/v1/tunnel" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer dc_gui_fixture" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("X-Matrica-Session-Expires-At", expires.UTC().Format(time.RFC3339))
+		socket, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"matrica-tunnel.v1"}})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer socket.CloseNow()
+		connected <- struct{}{}
+		_, _ = io.Copy(io.Discard, websocket.NetConn(ctx, socket, websocket.MessageBinary))
+	}))
+	defer gateway.Close()
+	cert := filepath.Join(store.Dir, "gateway.pem")
+	if err := os.WriteFile(cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: gateway.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MATRICA_GATEWAY_CA_FILE", cert)
+	t.Setenv("MATRICA_OTLP_URL", "")
+	gui := &agentGUI{ctx: ctx, now: time.Now, store: store, host: "127.0.0.1:8080", path: "/test-key/"}
+	action := func(name string) {
+		form := url.Values{"action": {name}, "gateway": {gateway.URL}}
+		origin := "http://" + gui.host
+		r := httptest.NewRequest(http.MethodPost, origin+gui.path, strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.Header.Set("Origin", origin)
+		w := httptest.NewRecorder()
+		gui.ServeHTTP(w, r)
+		if w.Code != http.StatusSeeOther {
+			t.Fatalf("%s response = %d", name, w.Code)
+		}
+	}
+	action("start")
+	select {
+	case <-connected:
+	case <-ctx.Done():
+		t.Fatal("GUI did not establish the tunnel")
+	}
+	action("stop")
+	for {
+		gui.mu.Lock()
+		stopped := gui.operation == "" && gui.stop == nil
+		gui.mu.Unlock()
+		if stopped {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("GUI did not stop the tunnel")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	record, err := store.Load()
+	if err != nil || record.NodeID != "node_gui" {
+		t.Fatalf("stop did not preserve the node: %v", err)
+	}
+}

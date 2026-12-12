@@ -1,0 +1,267 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	_ "embed"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"html/template"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/matricateam/matrica-agent/internal/credstore"
+)
+
+//go:embed gui.html
+var guiHTML string
+
+//go:embed estedad.ttf
+var guiFont []byte
+
+//go:embed estedad-OFL.txt
+var guiFontLicense string
+
+var guiTemplate = template.Must(template.New("agent").Parse(guiHTML))
+
+type guiSettings struct {
+	Control, Gateway, Resources string
+}
+
+type agentGUI struct {
+	ctx       context.Context
+	now       func() time.Time
+	store     *credstore.Store
+	host      string
+	path      string
+	mu        sync.Mutex
+	settings  guiSettings
+	operation string
+	message   string
+	stop      context.CancelFunc
+}
+
+func runGUI(ctx context.Context, args []string, stdout, stderr io.Writer, now func() time.Time) int {
+	flags := flag.NewFlagSet("matrica-agent gui", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	var settings guiSettings
+	flags.StringVar(&settings.Control, "control", os.Getenv("MATRICA_CONTROL_URL"), "نشانی Control Plane")
+	flags.StringVar(&settings.Gateway, "gateway", os.Getenv("MATRICA_GATEWAY_URL"), "نشانی HTTPS درگاه")
+	flags.StringVar(&settings.Resources, "resources", "", "مسیر فایل JSON سرویس‌های محلی")
+	dir := flags.String("config-dir", "", "پوشهٔ نگه‌داری اعتبار")
+	noBrowser := flags.Bool("no-browser", false, "فقط نشانی رابط را نمایش بده")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if flags.NArg() != 0 {
+		flags.Usage()
+		return 2
+	}
+	store, err := credentialStore(*dir)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	var nonce [24]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return fail(stderr, err)
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return fail(stderr, err)
+	}
+	defer listener.Close()
+	gui := &agentGUI{
+		ctx: ctx, now: now, store: store, host: listener.Addr().String(),
+		path: "/" + hex.EncodeToString(nonce[:]) + "/", settings: settings,
+	}
+	server := &http.Server{
+		Handler: gui, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
+		WriteTimeout: 35 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
+	}
+	finished := make(chan error, 1)
+	go func() { finished <- server.Serve(listener) }()
+	url := "http://" + gui.host + gui.path
+	fmt.Fprintln(stdout, url)
+	if !*noBrowser {
+		openGUI(url)
+	}
+	select {
+	case <-ctx.Done():
+		_ = server.Close()
+	case err := <-finished:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return fail(stderr, err)
+		}
+	}
+	return 0
+}
+
+func openGUI(url string) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", url)
+	case "linux":
+		cmd = exec.Command("xdg-open", url)
+	default:
+		return
+	}
+	go func() { _ = cmd.Run() }()
+}
+
+func (g *agentGUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.Host != g.host {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == g.path+"estedad.ttf" {
+		w.Header().Set("Content-Type", "font/ttf")
+		_, _ = w.Write(guiFont)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == g.path+"font-license.txt" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = io.WriteString(w, guiFontLicense)
+		return
+	}
+	if r.URL.Path != g.path {
+		http.NotFound(w, r)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		g.show(w)
+	case http.MethodPost:
+		if r.Header.Get("Origin") != "http://"+g.host {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "Invalid form", http.StatusBadRequest)
+			return
+		}
+		if !g.act(r) {
+			http.Error(w, "Invalid action", http.StatusBadRequest)
+			return
+		}
+		http.Redirect(w, r, g.path, http.StatusSeeOther)
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (g *agentGUI) show(w http.ResponseWriter) {
+	g.mu.Lock()
+	view := struct {
+		guiSettings
+		Path, Dir, Node, Credential, Operation, Message string
+	}{guiSettings: g.settings, Path: g.path, Dir: g.store.Dir, Operation: g.operation, Message: g.message}
+	g.mu.Unlock()
+	record, err := g.store.Load()
+	switch {
+	case errors.Is(err, credstore.ErrNotFound):
+		view.Credential = "ثبت نشده"
+	case err != nil:
+		view.Credential = "خواندن اعتبار ممکن نشد"
+	default:
+		view.Node = record.NodeID
+		if g.now().Before(record.ExpiresAt) {
+			view.Credential = "اعتبار محلی معتبر است"
+		} else {
+			view.Credential = "اعتبار محلی منقضی شده"
+		}
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = guiTemplate.Execute(w, view)
+}
+
+func (g *agentGUI) act(r *http.Request) bool {
+	action := r.PostFormValue("action")
+	switch action {
+	case "start", "stop", "enroll", "recover":
+	default:
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if action == "stop" {
+		if g.stop != nil {
+			g.operation = "stopping"
+			g.stop()
+		}
+		return true
+	}
+	if g.operation != "" {
+		return true
+	}
+	g.settings = guiSettings{
+		Control:   strings.TrimSpace(r.PostFormValue("control")),
+		Gateway:   strings.TrimSpace(r.PostFormValue("gateway")),
+		Resources: strings.TrimSpace(r.PostFormValue("resources")),
+	}
+	args := []string{action, "--config-dir", g.store.Dir}
+	g.message = ""
+	if action == "start" {
+		if g.settings.Gateway == "" {
+			g.message = "نشانی درگاه را وارد کنید."
+			return true
+		}
+		ctx, cancel := context.WithCancel(g.ctx)
+		g.stop, g.operation = cancel, "running"
+		go g.execute(ctx, cancel, []string{"run", "--config-dir", g.store.Dir, "--gateway", g.settings.Gateway, "--resources", g.settings.Resources}, "")
+		return true
+	}
+	token := strings.TrimSpace(r.PostFormValue("token"))
+	if g.settings.Control == "" || token == "" || strings.ContainsAny(token, "\r\n") {
+		g.message = "نشانی Control و توکن یک‌خطی را وارد کنید."
+		return true
+	}
+	args = append(args, "--control", g.settings.Control)
+	if action == "recover" {
+		args = append(args, "--node", strings.TrimSpace(r.PostFormValue("node")))
+	}
+	ctx, cancel := context.WithTimeout(g.ctx, 25*time.Second)
+	g.operation = "enrolling"
+	go g.execute(ctx, cancel, args, token)
+	return true
+}
+
+func (g *agentGUI) execute(ctx context.Context, cancel context.CancelFunc, args []string, token string) {
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	code := run(ctx, args, strings.NewReader(token+"\n"), &stdout, &stderr, g.now)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.operation, g.stop = "", nil
+	if code == 0 && args[0] == "run" {
+		g.message = "Agent متوقف شد."
+		return
+	}
+	message := stdout.String()
+	if code != 0 {
+		message = stderr.String()
+	}
+	if token != "" {
+		message = strings.ReplaceAll(message, token, "•••")
+	}
+	g.message = strings.TrimSpace(message)
+}

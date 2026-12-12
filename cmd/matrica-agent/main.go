@@ -47,6 +47,7 @@ const usage = `استفاده:
   matrica-agent status [--config-dir DIR]
   matrica-agent run [--gateway URL] [--resources FILE] [--config-dir DIR]
   matrica-agent version
+  matrica-agent gui [--config-dir DIR] [--control URL] [--gateway URL] [--resources FILE]
 
 بدون --approval، توکن ثبت از ورودی استاندارد خوانده می‌شود.
 --node فقط وقتی لازم است که اعتباری روی این دستگاه ذخیره نشده باشد؛
@@ -73,6 +74,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	if cmd == "run" {
 		return runTunnel(ctx, args, stderr, now)
+	}
+	if cmd == "gui" {
+		return runGUI(ctx, args, stdout, stderr, now)
 	}
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	fs.SetOutput(stderr)
