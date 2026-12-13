@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"encoding/pem"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -40,7 +42,7 @@ func TestGUIEnrollmentAndRequestIsolation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	gui := &agentGUI{
-		ctx: ctx, now: time.Now, store: &credstore.Store{Dir: t.TempDir()},
+		ctx: ctx, runner: run, now: time.Now, store: &credstore.Store{Dir: t.TempDir()},
 		host: "127.0.0.1:8080", path: "/test-key/",
 	}
 	form := url.Values{"control": {server.URL}, "token": {token}, "action": {"enroll"}}
@@ -125,7 +127,7 @@ func TestGUITunnelStartAndStop(t *testing.T) {
 	}
 	t.Setenv("MATRICA_GATEWAY_CA_FILE", cert)
 	t.Setenv("MATRICA_OTLP_URL", "")
-	gui := &agentGUI{ctx: ctx, now: time.Now, store: store, host: "127.0.0.1:8080", path: "/test-key/"}
+	gui := &agentGUI{ctx: ctx, runner: run, now: time.Now, store: store, host: "127.0.0.1:8080", path: "/test-key/"}
 	action := func(name string) {
 		form := url.Values{"action": {name}, "gateway": {gateway.URL}}
 		origin := "http://" + gui.host
@@ -161,5 +163,87 @@ func TestGUITunnelStartAndStop(t *testing.T) {
 	record, err := store.Load()
 	if err != nil || record.NodeID != "node_gui" {
 		t.Fatalf("stop did not preserve the node: %v", err)
+	}
+}
+
+func TestBrowserGUIWaitsForOperationOnExit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started, cleaning, cleaned := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	release := make(chan struct{})
+	finishCleanup := sync.OnceFunc(func() { close(release) })
+	defer finishCleanup()
+	runner := func(ctx context.Context, _ []string, _ io.Reader, _, _ io.Writer, _ func() time.Time) int {
+		close(started)
+		<-ctx.Done()
+		close(cleaning)
+		<-release
+		close(cleaned)
+		return 0
+	}
+	out, address := io.Pipe()
+	defer out.Close()
+	defer address.Close()
+	exited := make(chan bool, 1)
+	args := []string{"--no-browser", "--config-dir", t.TempDir()}
+	go func() {
+		defer address.Close()
+		code := runBrowserGUI(ctx, args, address, io.Discard, time.Now, runner)
+		select {
+		case <-cleaned:
+			exited <- code == 0
+		default:
+			exited <- false
+		}
+	}()
+	line, err := bufio.NewReader(out).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := strings.TrimSpace(line)
+	target, err := url.Parse(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	form := url.Values{"action": {"start"}, "gateway": {"https://example.test"}}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, page, strings.NewReader(form.Encode()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.Header.Set("Origin", target.Scheme+"://"+target.Host)
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusSeeOther {
+		t.Fatalf("Start response = %d", response.StatusCode)
+	}
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("operation did not start")
+	}
+	cancel()
+	select {
+	case <-cleaning:
+	case <-time.After(time.Second):
+		t.Fatal("operation was not canceled")
+	}
+	select {
+	case <-exited:
+		t.Fatal("browser GUI exited before operation cleanup finished")
+	case <-time.After(100 * time.Millisecond):
+	}
+	finishCleanup()
+	select {
+	case ok := <-exited:
+		if !ok {
+			t.Fatal("expected browser GUI to exit successfully after cleanup")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("browser GUI did not exit after cleanup")
 	}
 }

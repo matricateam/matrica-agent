@@ -43,8 +43,11 @@ type guiView struct {
 	Path, Dir, Node, Credential, Operation, Message string
 }
 
+type guiRunner func(context.Context, []string, io.Reader, io.Writer, io.Writer, func() time.Time) int
+
 type agentGUI struct {
 	ctx       context.Context
+	runner    guiRunner
 	now       func() time.Time
 	store     *credstore.Store
 	host      string
@@ -58,6 +61,10 @@ type agentGUI struct {
 }
 
 func runGUI(ctx context.Context, args []string, stdout, stderr io.Writer, now func() time.Time) int {
+	return runBrowserGUI(ctx, args, stdout, stderr, now, run)
+}
+
+func runBrowserGUI(ctx context.Context, args []string, stdout, stderr io.Writer, now func() time.Time, runner guiRunner) int {
 	flags := flag.NewFlagSet("matrica-agent gui", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	var settings guiSettings
@@ -89,8 +96,10 @@ func runGUI(ctx context.Context, args []string, stdout, stderr io.Writer, now fu
 		return fail(stderr, err)
 	}
 	defer listener.Close()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	gui := &agentGUI{
-		ctx: ctx, now: now, store: store, host: listener.Addr().String(),
+		ctx: ctx, runner: runner, now: now, store: store, host: listener.Addr().String(),
 		path: "/" + hex.EncodeToString(nonce[:]) + "/", settings: settings,
 	}
 	server := &http.Server{
@@ -104,13 +113,18 @@ func runGUI(ctx context.Context, args []string, stdout, stderr io.Writer, now fu
 	if !*noBrowser {
 		openGUI(url)
 	}
+	var serveErr error
 	select {
 	case <-ctx.Done():
-		_ = server.Close()
-	case err := <-finished:
-		if !errors.Is(err, http.ErrServerClosed) {
-			return fail(stderr, err)
-		}
+	case serveErr = <-finished:
+	}
+	cancel()
+	_ = server.Close()
+	if done := gui.pending(); done != nil {
+		<-done
+	}
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		return fail(stderr, serveErr)
 	}
 	return 0
 }
@@ -215,6 +229,9 @@ func (g *agentGUI) apply(action string, settings guiSettings, token, node string
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.ctx.Err() != nil {
+		return true
+	}
 	if action == "stop" {
 		if g.stop != nil {
 			g.operation = "stopping"
@@ -260,12 +277,12 @@ func (g *agentGUI) apply(action string, settings guiSettings, token, node string
 }
 
 func (g *agentGUI) execute(ctx context.Context, cancel context.CancelFunc, args []string, token string) {
-	defer cancel()
 	var stdout, stderr bytes.Buffer
-	code := run(ctx, args, strings.NewReader(token+"\n"), &stdout, &stderr, g.now)
+	code := g.runner(ctx, args, strings.NewReader(token+"\n"), &stdout, &stderr, g.now)
+	cancel()
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	close(g.done)
+	defer close(g.done)
 	g.done = nil
 	g.operation, g.stop = "", nil
 	if code == 0 && args[0] == "run" {

@@ -52,7 +52,7 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 	defer removeFont()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	controller := &agentGUI{ctx: ctx, now: time.Now, store: store}
+	controller := &agentGUI{ctx: ctx, runner: run, now: time.Now, store: store}
 	var (
 		window                     *walk.MainWindow
 		control, gateway, resource *walk.LineEdit
