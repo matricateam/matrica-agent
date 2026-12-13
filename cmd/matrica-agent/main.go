@@ -28,6 +28,7 @@ import (
 // version is overridden at build time with -ldflags "-X main.version=...".
 var version = "dev"
 var revision = "unknown"
+var desktopMain func([]string) int
 
 func agentVersion() string {
 	if v := strings.TrimSpace(version); v != "" && v != "dev" {
@@ -47,6 +48,7 @@ const usage = `استفاده:
   matrica-agent status [--config-dir DIR]
   matrica-agent run [--gateway URL] [--resources FILE] [--config-dir DIR]
   matrica-agent version
+  matrica-agent gui [--config-dir DIR] [--control URL] [--gateway URL] [--resources FILE]
 
 بدون --approval، توکن ثبت از ورودی استاندارد خوانده می‌شود.
 --node فقط وقتی لازم است که اعتباری روی این دستگاه ذخیره نشده باشد؛
@@ -56,6 +58,9 @@ const usage = `استفاده:
 `
 
 func main() {
+	if desktopMain != nil {
+		os.Exit(desktopMain(os.Args[1:]))
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	os.Exit(run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr, time.Now))
@@ -73,6 +78,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	if cmd == "run" {
 		return runTunnel(ctx, args, stderr, now)
+	}
+	if cmd == "gui" {
+		return runGUI(ctx, args, stdout, stderr, now)
 	}
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	fs.SetOutput(stderr)

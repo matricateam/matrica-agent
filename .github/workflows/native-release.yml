@@ -44,6 +44,7 @@ jobs:
         with:
           go-version: '1.25.11'
       - run: go test ./...
+      - run: go test -tags desktop ./cmd/matrica-agent
 
   release:
     if: github.ref_type == 'tag'

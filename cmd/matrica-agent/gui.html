@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {{if or (eq .Operation "enrolling") (eq .Operation "stopping")}}<meta http-equiv="refresh" content="2">{{end}}
+  <title>Matrica Agent</title>
+  <style>
+    @font-face { font-family: Estedad; src: url("./estedad.ttf") format("truetype"); font-weight: 100 900; font-display: swap; }
+    :root { color-scheme: light; font-family: Estedad, Tahoma, sans-serif; color: #172a28; background: #eef4f1; }
+    body { margin: 0; }
+    main { max-width: 760px; margin: 0 auto; padding: 3rem 1rem; }
+    h1 { margin: 0 0 1.25rem; text-align: right; letter-spacing: -.025em; }
+    h2 { font-size: 1.1rem; margin: 0 0 1rem; }
+    section { background: #fff; border: 1px solid #d5e0dc; border-radius: 12px; padding: 1.25rem; margin-bottom: 1rem; }
+    dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .55rem 1rem; margin: 0; }
+    dd { margin: 0; overflow-wrap: anywhere; }
+    label { display: block; margin-block: .8rem .35rem; }
+    input { box-sizing: border-box; width: 100%; padding: .62rem .7rem; border: 1px solid #80968e; border-radius: 7px; color: inherit; background: white; }
+    button, a.refresh { font: inherit; padding: .55rem .85rem; border: 1px solid #426960; border-radius: 7px; color: #173c34; background: #fff; }
+    a.refresh { display: inline-block; margin-block-start: 1rem; text-decoration: none; }
+    button.primary { color: #fff; background: #205849; border-color: #205849; }
+    button:disabled { opacity: .48; }
+    button:enabled { cursor: pointer; }
+    :focus-visible { outline: 3px solid #226850; outline-offset: 3px; }
+    .actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1rem; }
+    .message { margin: 1rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+    code { direction: ltr; unicode-bidi: isolate; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+<main>
+  <h1><bdi dir="ltr">Matrica Agent</bdi></h1>
+  <section aria-labelledby="status">
+    <h2 id="status">وضعیت دستگاه</h2>
+    <dl>
+      <dt>اعتبار محلی</dt><dd>{{.Credential}}</dd>
+      {{if .Node}}<dt>شناسهٔ دستگاه</dt><dd><code>{{.Node}}</code></dd>{{end}}
+      <dt>Agent</dt><dd>{{if eq .Operation "running"}}در حال اجرا{{else if eq .Operation "stopping"}}در حال توقف{{else if eq .Operation "enrolling"}}در حال ثبت یا بازیابی{{else}}متوقف{{end}}</dd>
+      <dt>مسیر داده</dt><dd><code>{{.Dir}}</code></dd>
+    </dl>
+    {{if .Message}}<p class="message" role="status">{{.Message}}</p>{{end}}
+    <a class="refresh" href="{{.Path}}">به‌روزرسانی وضعیت</a>
+  </section>
+  <form method="post" action="{{.Path}}" autocomplete="off">
+    <section aria-labelledby="tunnel">
+      <h2 id="tunnel">اجرای Agent</h2>
+      <label for="gateway">نشانی Gateway</label>
+      <input id="gateway" name="gateway" dir="ltr" value="{{.Gateway}}" placeholder="https://agent.example.test">
+      <label for="resources">مسیر فایل Resource (اختیاری)</label>
+      <input id="resources" name="resources" dir="ltr" value="{{.Resources}}">
+      <div class="actions">
+        <button class="primary" name="action" value="start" {{if .Operation}}disabled{{end}}>شروع</button>
+        <button name="action" value="stop" {{if ne .Operation "running"}}disabled{{end}}>توقف</button>
+      </div>
+    </section>
+    <section aria-labelledby="enroll">
+      <h2 id="enroll">ثبت یا بازیابی دستگاه</h2>
+      <label for="control">نشانی Control Plane</label>
+      <input id="control" name="control" dir="ltr" value="{{.Control}}" placeholder="https://control.example.test">
+      <label for="token">توکن ثبت یا بازیابی</label>
+      <input id="token" name="token" type="password" dir="ltr" autocomplete="new-password">
+      {{if not .Node}}
+      <label for="node">شناسهٔ دستگاه برای بازیابی (در صورت نبود اعتبار قبلی)</label>
+      <input id="node" name="node" dir="ltr">
+      {{end}}
+      <div class="actions">
+        <button name="action" value="enroll" {{if .Operation}}disabled{{end}}>ثبت با توکن</button>
+        <button name="action" value="recover" {{if .Operation}}disabled{{end}}>بازیابی</button>
+      </div>
+    </section>
+  </form>
+</main>
+</body>
+</html>
