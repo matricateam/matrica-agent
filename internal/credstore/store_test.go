@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -101,6 +102,9 @@ func TestSessionFollowsExpiry(t *testing.T) {
 
 func assertMode(t *testing.T, path string, want os.FileMode) {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		return // NTFS uses ACLs rather than Unix permission bits.
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)

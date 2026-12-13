@@ -1,8 +1,8 @@
-//go:build !linux
+//go:build !linux && !windows
 
 package main
 
 import "os"
 
-// disableEcho is implemented for Linux only, the platform of this Agent.
+// disableEcho is unavailable on the remaining platforms.
 func disableEcho(*os.File) (func(), error) { return nil, nil }
