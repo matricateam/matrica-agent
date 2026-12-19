@@ -58,6 +58,7 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 		control, gateway, resource *walk.LineEdit
 		node, token                *walk.LineEdit
 		credential, state, message *walk.Label
+		enrollmentHint             *walk.Label
 		enroll, recoverNode        *walk.PushButton
 		start, stop, exit          *walk.PushButton
 	)
@@ -82,7 +83,8 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 		_ = message.SetText(view.Message)
 		idle := view.Operation == "" && !exiting
 		start.SetEnabled(idle)
-		enroll.SetEnabled(idle)
+		enroll.SetEnabled(idle && view.Node == "")
+		enrollmentHint.SetVisible(view.Node != "")
 		recoverNode.SetEnabled(idle)
 		node.SetEnabled(idle && view.Node == "")
 		stop.SetEnabled(view.Operation == "running" && !exiting)
@@ -129,6 +131,7 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 				gui.Label{Text: "شناسهٔ دستگاه برای بازیابی"}, gui.LineEdit{AssignTo: &node, CueBanner: "در صورت نبود اعتبار قبلی"},
 				gui.PushButton{AssignTo: &enroll, Text: "ثبت با توکن", OnClicked: func() { act("enroll") }},
 				gui.PushButton{AssignTo: &recoverNode, Text: "بازیابی", OnClicked: func() { act("recover") }},
+				gui.Label{AssignTo: &enrollmentHint, ColumnSpan: 2, Text: "این دستگاه ثبت شده است. برای دریافت اعتبار تازه، از «بازیابی» استفاده کنید."},
 			}},
 			gui.Label{AssignTo: &message, Text: " ", MinSize: gui.Size{Height: 25}},
 			gui.VSpacer{},
