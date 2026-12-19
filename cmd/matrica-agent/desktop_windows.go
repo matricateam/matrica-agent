@@ -55,25 +55,34 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 	controller := &agentGUI{ctx: ctx, runner: run, now: time.Now, store: store}
 	var (
 		window                     *walk.MainWindow
+		notify                     *walk.NotifyIcon
+		trayStart, trayStop        *walk.Action
 		control, gateway, resource *walk.LineEdit
 		node, token                *walk.LineEdit
 		credential, state, message *walk.Label
 		enrollmentHint             *walk.Label
-		enroll, recoverNode        *walk.PushButton
-		start, stop, exit          *walk.PushButton
+		enroll, recoverNode, resetCred *walk.PushButton
+		start, stop, exit              *walk.PushButton
 	)
 	exiting := false
+	quitting := false
+	trayNotified := false
 	refresh := func() {
 		view := controller.view()
+		var statusText string
 		switch view.Operation {
 		case "running":
-			_ = state.SetText("در حال اجرا")
+			statusText = "در حال اجرا"
 		case "stopping":
-			_ = state.SetText("در حال توقف")
+			statusText = "در حال توقف"
 		case "enrolling":
-			_ = state.SetText("در حال ثبت یا بازیابی")
+			statusText = "در حال ثبت یا بازیابی"
 		default:
-			_ = state.SetText("متوقف")
+			statusText = "متوقف"
+		}
+		_ = state.SetText(statusText)
+		if notify != nil {
+			_ = notify.SetToolTip(title + " — " + statusText)
 		}
 		text := view.Credential
 		if view.Node != "" {
@@ -82,12 +91,21 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 		_ = credential.SetText(text)
 		_ = message.SetText(view.Message)
 		idle := view.Operation == "" && !exiting
+		running := view.Operation == "running" && !exiting
 		start.SetEnabled(idle)
+		if trayStart != nil {
+			_ = trayStart.SetEnabled(idle)
+		}
 		enroll.SetEnabled(idle && view.Node == "")
 		enrollmentHint.SetVisible(view.Node != "")
 		recoverNode.SetEnabled(idle)
+		resetCred.SetEnabled(idle && view.Node != "")
+		resetCred.SetVisible(view.Node != "")
 		node.SetEnabled(idle && view.Node == "")
-		stop.SetEnabled(view.Operation == "running" && !exiting)
+		stop.SetEnabled(running)
+		if trayStop != nil {
+			_ = trayStop.SetEnabled(running)
+		}
 	}
 	act := func(action string) {
 		settings := guiSettings{Control: control.Text(), Gateway: gateway.Text(), Resources: resource.Text()}
@@ -97,9 +115,16 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 		}
 		refresh()
 	}
+	showWindow := func() {
+		window.Show()
+		_ = window.Activate()
+	}
 	startTunnel := func() { act("start") }
 	stopTunnel := func() { act("stop") }
-	exitWindow := func() { _ = window.Close() }
+	exitWindow := func() {
+		quitting = true
+		_ = window.Close()
+	}
 	browseResources := func() {
 		dialog := walk.FileDialog{Title: "انتخاب فایل Resource", Filter: "JSON (*.json)|*.json|All files (*.*)|*.*", FilePath: resource.Text()}
 		if selected, err := dialog.ShowOpen(window); err == nil && selected {
@@ -131,7 +156,12 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 				gui.Label{Text: "شناسهٔ دستگاه برای بازیابی"}, gui.LineEdit{AssignTo: &node, CueBanner: "در صورت نبود اعتبار قبلی"},
 				gui.PushButton{AssignTo: &enroll, Text: "ثبت با توکن", OnClicked: func() { act("enroll") }},
 				gui.PushButton{AssignTo: &recoverNode, Text: "بازیابی", OnClicked: func() { act("recover") }},
-				gui.Label{AssignTo: &enrollmentHint, ColumnSpan: 2, Text: "این دستگاه ثبت شده است. برای دریافت اعتبار تازه، از «بازیابی» استفاده کنید."},
+				gui.Label{AssignTo: &enrollmentHint, ColumnSpan: 2, Text: "این دستگاه ثبت شده است. برای اعتبار تازه از «بازیابی»، یا پس از حذف در پنل از «پاک کردن اعتبار محلی» استفاده کنید."},
+				gui.PushButton{AssignTo: &resetCred, ColumnSpan: 2, Text: "پاک کردن اعتبار محلی (ثبت جدید)", OnClicked: func() {
+					if walk.MsgBox(window, title, "اعتبار محلی این دستگاه پاک شود تا بتوانید دوباره ثبت کنید؟", walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) == walk.DlgCmdYes {
+						act("reset")
+					}
+				}},
 			}},
 			gui.Label{AssignTo: &message, Text: " ", MinSize: gui.Size{Height: 25}},
 			gui.VSpacer{},
@@ -144,7 +174,58 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 		walk.MsgBox(nil, title, err.Error(), walk.MsgBoxIconError)
 		return 1
 	}
-	window.Closing().Attach(func(canceled *bool, _ walk.CloseReason) {
+	if icon := walk.IconApplication(); icon != nil {
+		_ = window.SetIcon(icon)
+	}
+	if ni, err := walk.NewNotifyIcon(window); err == nil {
+		notify = ni
+		defer func() { _ = notify.Dispose() }()
+		if icon := walk.IconApplication(); icon != nil {
+			_ = notify.SetIcon(icon)
+		}
+		_ = notify.SetToolTip(title)
+		notify.MouseDown().Attach(func(_, _ int, button walk.MouseButton) {
+			if button == walk.LeftButton {
+				showWindow()
+			}
+		})
+		notify.MessageClicked().Attach(showWindow)
+
+		showAction := walk.NewAction()
+		_ = showAction.SetText("نمایش پنجره")
+		showAction.Triggered().Attach(showWindow)
+
+		trayStart = walk.NewAction()
+		_ = trayStart.SetText("شروع")
+		trayStart.Triggered().Attach(startTunnel)
+
+		trayStop = walk.NewAction()
+		_ = trayStop.SetText("توقف")
+		trayStop.Triggered().Attach(stopTunnel)
+
+		exitAction := walk.NewAction()
+		_ = exitAction.SetText("خروج (Exit)")
+		exitAction.Triggered().Attach(exitWindow)
+
+		actions := notify.ContextMenu().Actions()
+		_ = actions.Add(showAction)
+		_ = actions.Add(walk.NewSeparatorAction())
+		_ = actions.Add(trayStart)
+		_ = actions.Add(trayStop)
+		_ = actions.Add(walk.NewSeparatorAction())
+		_ = actions.Add(exitAction)
+		_ = notify.SetVisible(true)
+	}
+	window.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
+		if !quitting && notify != nil && reason == walk.CloseReasonUser {
+			*canceled = true
+			window.Hide()
+			if !trayNotified {
+				trayNotified = true
+				_ = notify.ShowInfo(title, "برنامه در نوار وظیفه (System Tray) فعال است. برای خروج کامل، روی آیکون کلیک راست کنید و «خروج (Exit)» را بزنید.")
+			}
+			return
+		}
 		done := controller.pending()
 		if done == nil {
 			cancel()
@@ -161,7 +242,10 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 		cancel()
 		go func() {
 			<-done
-			window.Synchronize(func() { _ = window.Close() })
+			window.Synchronize(func() {
+				quitting = true
+				_ = window.Close()
+			})
 		}()
 	})
 	refresh()

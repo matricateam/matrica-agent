@@ -151,6 +151,20 @@ func (s *Store) Save(r Record) error {
 	return nil
 }
 
+// Clear removes the stored credential file so the device can be enrolled anew.
+// It returns nil when no credential is stored.
+func (s *Store) Clear() error {
+	unlock, err := s.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := os.Remove(s.Path()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 func (s *Store) ensureDir() error {
 	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
 		return err
