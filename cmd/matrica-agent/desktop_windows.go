@@ -14,6 +14,7 @@ import (
 
 	"github.com/lxn/walk"
 	gui "github.com/lxn/walk/declarative"
+	"github.com/matricateam/matrica-agent/internal/profile"
 	"golang.org/x/sys/windows"
 )
 
@@ -33,34 +34,52 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 	flags := flag.NewFlagSet(title, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	configDir := flags.String("config-dir", "", "پوشهٔ داده")
+	profileID := flags.String("profile", "", "شناسهٔ محلی پروفایل")
+	controlURL := flags.String("control", os.Getenv("MATRICA_CONTROL_URL"), "نشانی Control Plane")
+	gatewayURL := flags.String("gateway", os.Getenv("MATRICA_GATEWAY_URL"), "نشانی Gateway")
 	resourceFile := flags.String("resources", "", "مسیر فایل Resource")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 		if !errors.Is(err, flag.ErrHelp) {
-			walk.MsgBox(nil, title, "پارامترهای پذیرفته‌شده: --config-dir DIR، --resources FILE", walk.MsgBoxIconError)
+			walk.MsgBox(nil, title, "پارامترهای پذیرفته‌شده: --config-dir DIR، --profile ID، --control URL، --gateway URL، --resources FILE", walk.MsgBoxIconError)
 			return 2
 		}
-		walk.MsgBox(nil, title, "برای انتخاب مسیر داده یا فایل Resource از --config-dir DIR و --resources FILE استفاده کنید.", walk.MsgBoxIconInformation)
+		walk.MsgBox(nil, title, "برای انتخاب پروفایل و مسیر داده از --profile ID و --config-dir DIR استفاده کنید. --resources FILE مسیر فایل Resource را تعیین می‌کند.", walk.MsgBoxIconInformation)
 		return 0
 	}
-	store, err := credentialStore(*configDir)
+	catalog, err := profile.Open(*configDir)
 	if err != nil {
-		walk.MsgBox(nil, title, err.Error(), walk.MsgBoxIconError)
+		walk.MsgBox(nil, title, explain(err), walk.MsgBoxIconError)
 		return 1
 	}
+	p, err := chooseGUIProfile(catalog, *profileID)
+	if err != nil {
+		walk.MsgBox(nil, title, explain(err), walk.MsgBoxIconError)
+		return 1
+	}
+	settings := p.Settings
+	settings.Control = cliSetting(flags, "control", *controlURL, settings.Control)
+	settings.Gateway = cliSetting(flags, "gateway", *gatewayURL, settings.Gateway)
+	settings.Resources = cliSetting(flags, "resources", *resourceFile, settings.Resources)
 
 	font, removeFont := desktopFont()
 	defer removeFont()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	controller := &agentGUI{ctx: ctx, runner: run, now: time.Now, store: store}
+	controller := &agentGUI{ctx: ctx, runner: run, now: time.Now, store: p.Store, catalog: &catalog, profileID: p.ID, profileName: p.Name, settings: settings}
 	var (
-		window                     *walk.MainWindow
-		control, gateway, resource *walk.LineEdit
-		node, token                *walk.LineEdit
-		credential, state, message *walk.Label
-		enrollmentHint             *walk.Label
-		enroll, recoverNode        *walk.PushButton
-		start, stop, exit          *walk.PushButton
+		window                                                   *walk.MainWindow
+		control, gateway, resource                               *walk.LineEdit
+		openProfile                                              *walk.Label
+		profileList                                              *walk.ComboBox
+		profileIDs                                               []string
+		profileName, dataDir                                     *walk.LineEdit
+		autoConnect                                              *walk.CheckBox
+		selectProfile, createProfile, saveProfile, deleteProfile *walk.PushButton
+		node, token                                              *walk.LineEdit
+		credential, state, message                               *walk.Label
+		enrollmentHint                                           *walk.Label
+		enroll, recoverNode                                      *walk.PushButton
+		start, stop, exit                                        *walk.PushButton
 	)
 	exiting := false
 	refresh := func() {
@@ -81,20 +100,90 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 		}
 		_ = credential.SetText(text)
 		_ = message.SetText(view.Message)
+		_ = dataDir.SetText(view.Dir)
+		_ = openProfile.SetText(view.ProfileName)
 		idle := view.Operation == "" && !exiting
 		start.SetEnabled(idle)
 		enroll.SetEnabled(idle && view.Node == "")
 		enrollmentHint.SetVisible(view.Node != "")
 		recoverNode.SetEnabled(idle)
 		node.SetEnabled(idle && view.Node == "")
+		profileList.SetEnabled(idle && len(profileIDs) != 0)
+		selectProfile.SetEnabled(idle && len(profileIDs) != 0)
+		createProfile.SetEnabled(idle)
+		saveProfile.SetEnabled(idle && view.ProfileID != "")
+		deleteProfile.SetEnabled(idle && view.ProfileID != "")
+		autoConnect.SetEnabled(idle && view.ProfileID != "")
 		stop.SetEnabled(view.Operation == "running" && !exiting)
 	}
+	readSettings := func() guiSettings {
+		return guiSettings{
+			Control: control.Text(), Gateway: gateway.Text(), Resources: resource.Text(),
+			AutoConnect: autoConnect.Checked(),
+		}
+	}
+	syncProfiles := func() {
+		profiles, err := controller.profiles()
+		if err != nil {
+			walk.MsgBox(window, title, explain(err), walk.MsgBoxIconError)
+			return
+		}
+		view := controller.view()
+		profileIDs = make([]string, len(profiles))
+		names := make([]string, len(profiles))
+		selected := -1
+		for i, p := range profiles {
+			profileIDs[i], names[i] = p.ID, p.Name
+			if view.ProfileID == p.ID {
+				selected = i
+			}
+		}
+		_ = profileList.SetModel(names)
+		_ = profileList.SetCurrentIndex(selected)
+	}
+	syncSettings := func(view guiView) {
+		_ = control.SetText(view.Control)
+		_ = gateway.SetText(view.Gateway)
+		_ = resource.SetText(view.Resources)
+		autoConnect.SetChecked(view.AutoConnect)
+		_ = token.SetText("")
+		_ = node.SetText("")
+	}
 	act := func(action string) {
-		settings := guiSettings{Control: control.Text(), Gateway: gateway.Text(), Resources: resource.Text()}
-		controller.apply(action, settings, token.Text(), node.Text())
+		selected := controller.view().ProfileID
+		controller.apply(action, readSettings(), token.Text(), node.Text(), nil)
 		if action == "enroll" || action == "recover" {
 			_ = token.SetText("")
 		}
+		if controller.view().ProfileID != selected {
+			syncProfiles()
+		}
+		refresh()
+	}
+	manage := func(action string) {
+		view := controller.view()
+		target := ""
+		index := profileList.CurrentIndex()
+		if index >= 0 && index < len(profileIDs) {
+			target = profileIDs[index]
+		}
+		localOnly := false
+		if action == "delete-profile" {
+			confirmed := walk.MsgBox(window, "حذف محلی پروفایل",
+				"اعتبار و تنظیمات محلی «"+view.ProfileName+"» حذف می‌شوند. لغو دسترسی سرور از داشبورد انجام می‌شود. پروفایل محلی حذف شود؟",
+				walk.MsgBoxYesNo|walk.MsgBoxIconWarning|walk.MsgBoxDefButton2)
+			if confirmed != walk.DlgCmdYes {
+				return
+			}
+			localOnly = true
+		}
+		controller.manageProfile(action, view.ProfileID, target, profileName.Text(), localOnly, readSettings())
+		updated := controller.view()
+		if view.ProfileID != updated.ProfileID {
+			_ = profileName.SetText("")
+			syncSettings(updated)
+		}
+		syncProfiles()
 		refresh()
 	}
 	startTunnel := func() { act("start") }
@@ -107,26 +196,36 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 		}
 	}
 	layout := gui.MainWindow{
-		AssignTo: &window, Title: title, Size: gui.Size{Width: 650, Height: 580},
-		MinSize: gui.Size{Width: 580, Height: 520}, RightToLeftLayout: true,
+		AssignTo: &window, Title: title, Size: gui.Size{Width: 700, Height: 720},
+		MinSize: gui.Size{Width: 600, Height: 645}, RightToLeftLayout: true,
 		Font: gui.Font{Family: font, PointSize: 10}, Layout: gui.VBox{},
 		Children: []gui.Widget{
+			gui.GroupBox{Title: "پروفایل‌های محلی", Layout: gui.Grid{Columns: 2}, Children: []gui.Widget{
+				gui.ComboBox{AssignTo: &profileList, Model: []string{}},
+				gui.PushButton{AssignTo: &selectProfile, Text: "بازکردن پروفایل", OnClicked: func() { manage("select-profile") }},
+				gui.LineEdit{AssignTo: &profileName, CueBanner: "نام پروفایل تازه", MaxLength: 100},
+				gui.PushButton{AssignTo: &createProfile, Text: "ساخت پروفایل", OnClicked: func() { manage("create-profile") }},
+				gui.PushButton{AssignTo: &saveProfile, Text: "ذخیرهٔ تنظیمات", OnClicked: func() { manage("save-profile") }},
+				gui.PushButton{AssignTo: &deleteProfile, Text: "حذف محلی", OnClicked: func() { manage("delete-profile") }},
+			}},
 			gui.GroupBox{Title: "وضعیت دستگاه", Layout: gui.Grid{Columns: 2}, Children: []gui.Widget{
+				gui.Label{Text: "پروفایل باز"}, gui.Label{AssignTo: &openProfile},
 				gui.Label{Text: "اعتبار محلی"}, gui.Label{AssignTo: &credential},
 				gui.Label{Text: "Agent"}, gui.Label{AssignTo: &state},
-				gui.Label{Text: "مسیر داده"}, gui.LineEdit{Text: store.Dir, ReadOnly: true},
+				gui.Label{Text: "مسیر داده"}, gui.LineEdit{AssignTo: &dataDir, ReadOnly: true},
 			}},
 			gui.GroupBox{Title: "اجرای Agent", Layout: gui.Grid{Columns: 2}, Children: []gui.Widget{
-				gui.Label{Text: "نشانی Gateway"}, gui.LineEdit{AssignTo: &gateway, Text: os.Getenv("MATRICA_GATEWAY_URL"), CueBanner: "https://agent.example.test"},
+				gui.Label{Text: "نشانی Gateway"}, gui.LineEdit{AssignTo: &gateway, Text: settings.Gateway, CueBanner: "https://agent.example.test"},
 				gui.Label{Text: "فایل Resource (اختیاری)"},
 				gui.Composite{Layout: gui.HBox{MarginsZero: true}, Children: []gui.Widget{
-					gui.LineEdit{AssignTo: &resource, Text: *resourceFile}, gui.PushButton{Text: "انتخاب فایل…", OnClicked: browseResources},
+					gui.LineEdit{AssignTo: &resource, Text: settings.Resources}, gui.PushButton{Text: "انتخاب فایل…", OnClicked: browseResources},
 				}},
+				gui.CheckBox{AssignTo: &autoConnect, ColumnSpan: 2, Text: "ترجیح اتصال خودکار", Checked: settings.AutoConnect},
 				gui.PushButton{AssignTo: &start, Text: "شروع", OnClicked: startTunnel},
 				gui.PushButton{AssignTo: &stop, Text: "توقف", OnClicked: stopTunnel},
 			}},
 			gui.GroupBox{Title: "ثبت یا بازیابی دستگاه", Layout: gui.Grid{Columns: 2}, Children: []gui.Widget{
-				gui.Label{Text: "نشانی Control Plane"}, gui.LineEdit{AssignTo: &control, Text: os.Getenv("MATRICA_CONTROL_URL"), CueBanner: "https://control.example.test"},
+				gui.Label{Text: "نشانی Control Plane"}, gui.LineEdit{AssignTo: &control, Text: settings.Control, CueBanner: "https://control.example.test"},
 				gui.Label{Text: "توکن ثبت یا بازیابی"}, gui.LineEdit{AssignTo: &token, PasswordMode: true},
 				gui.Label{Text: "شناسهٔ دستگاه برای بازیابی"}, gui.LineEdit{AssignTo: &node, CueBanner: "در صورت نبود اعتبار قبلی"},
 				gui.PushButton{AssignTo: &enroll, Text: "ثبت با توکن", OnClicked: func() { act("enroll") }},
@@ -164,6 +263,7 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 			window.Synchronize(func() { _ = window.Close() })
 		}()
 	})
+	syncProfiles()
 	refresh()
 	go func() {
 		ticker := time.NewTicker(400 * time.Millisecond)

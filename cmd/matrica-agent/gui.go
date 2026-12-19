@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/matricateam/matrica-agent/internal/credstore"
+	"github.com/matricateam/matrica-agent/internal/profile"
 )
 
 //go:embed gui.html
@@ -34,30 +35,33 @@ var guiFontLicense string
 
 var guiTemplate = template.Must(template.New("agent").Parse(guiHTML))
 
-type guiSettings struct {
-	Control, Gateway, Resources string
-}
+type guiSettings = profile.Settings
 
 type guiView struct {
 	guiSettings
 	Path, Dir, Node, Credential, Operation, Message string
+	ProfileID, ProfileName                          string
+	Profiles                                        []profile.Profile
 }
 
 type guiRunner func(context.Context, []string, io.Reader, io.Writer, io.Writer, func() time.Time) int
 
 type agentGUI struct {
-	ctx       context.Context
-	runner    guiRunner
-	now       func() time.Time
-	store     *credstore.Store
-	host      string
-	path      string
-	mu        sync.Mutex
-	settings  guiSettings
-	operation string
-	message   string
-	stop      context.CancelFunc
-	done      chan struct{}
+	ctx         context.Context
+	runner      guiRunner
+	now         func() time.Time
+	store       *credstore.Store
+	catalog     *profile.Catalog
+	profileID   string
+	profileName string
+	host        string
+	path        string
+	mu          sync.Mutex
+	settings    guiSettings
+	operation   string
+	message     string
+	stop        context.CancelFunc
+	done        chan struct{}
 }
 
 func runGUI(ctx context.Context, args []string, stdout, stderr io.Writer, now func() time.Time) int {
@@ -72,6 +76,7 @@ func runBrowserGUI(ctx context.Context, args []string, stdout, stderr io.Writer,
 	flags.StringVar(&settings.Gateway, "gateway", os.Getenv("MATRICA_GATEWAY_URL"), "نشانی HTTPS درگاه")
 	flags.StringVar(&settings.Resources, "resources", "", "مسیر فایل JSON سرویس‌های محلی")
 	dir := flags.String("config-dir", "", "پوشهٔ نگه‌داری اعتبار")
+	profileID := flags.String("profile", "", "شناسهٔ محلی پروفایل")
 	noBrowser := flags.Bool("no-browser", false, "فقط نشانی رابط را نمایش بده")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -83,10 +88,18 @@ func runBrowserGUI(ctx context.Context, args []string, stdout, stderr io.Writer,
 		flags.Usage()
 		return 2
 	}
-	store, err := credentialStore(*dir)
+	catalog, err := profile.Open(*dir)
 	if err != nil {
 		return fail(stderr, err)
 	}
+	p, err := chooseGUIProfile(catalog, *profileID)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	settings.Control = cliSetting(flags, "control", settings.Control, p.Control)
+	settings.Gateway = cliSetting(flags, "gateway", settings.Gateway, p.Gateway)
+	settings.Resources = cliSetting(flags, "resources", settings.Resources, p.Resources)
+	settings.AutoConnect = p.AutoConnect
 	var nonce [24]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return fail(stderr, err)
@@ -99,7 +112,7 @@ func runBrowserGUI(ctx context.Context, args []string, stdout, stderr io.Writer,
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	gui := &agentGUI{
-		ctx: ctx, runner: runner, now: now, store: store, host: listener.Addr().String(),
+		ctx: ctx, runner: runner, now: now, store: p.Store, profileID: p.ID, profileName: p.Name, catalog: &catalog, host: listener.Addr().String(),
 		path: "/" + hex.EncodeToString(nonce[:]) + "/", settings: settings,
 	}
 	server := &http.Server{
@@ -191,14 +204,21 @@ func (g *agentGUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (g *agentGUI) show(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = guiTemplate.Execute(w, g.view())
+	view := g.view()
+	var err error
+	view.Profiles, err = g.profiles()
+	if err != nil && view.Message == "" {
+		view.Message = explain(err)
+	}
+	_ = guiTemplate.Execute(w, view)
 }
 
 func (g *agentGUI) view() guiView {
 	g.mu.Lock()
-	view := guiView{guiSettings: g.settings, Path: g.path, Dir: g.store.Dir, Operation: g.operation, Message: g.message}
+	view := guiView{guiSettings: g.settings, Path: g.path, Dir: g.store.Dir, ProfileID: g.profileID, ProfileName: g.profileName, Operation: g.operation, Message: g.message}
+	store := g.store
 	g.mu.Unlock()
-	record, err := g.store.Load()
+	record, err := store.Load()
 	switch {
 	case errors.Is(err, credstore.ErrNotFound):
 		view.Credential = "ثبت نشده"
@@ -215,13 +235,146 @@ func (g *agentGUI) view() guiView {
 	return view
 }
 
-func (g *agentGUI) act(r *http.Request) bool {
-	return g.apply(r.PostFormValue("action"), guiSettings{
-		Control: r.PostFormValue("control"), Gateway: r.PostFormValue("gateway"), Resources: r.PostFormValue("resources"),
-	}, r.PostFormValue("token"), r.PostFormValue("node"))
+// chooseGUIProfile opens the configured profile or the first available
+// profile. An empty installation remains empty until the user acts.
+func chooseGUIProfile(catalog profile.Catalog, id string) (profile.Profile, error) {
+	p, err := catalog.Resolve(id, false)
+	if id != "" || (err == nil && p.ID != "") || (err != nil && !errors.Is(err, profile.ErrNotFound)) {
+		return p, err
+	}
+	list, err := catalog.List()
+	if err != nil {
+		return profile.Profile{}, err
+	}
+	if len(list) != 0 {
+		return list[0], nil
+	}
+	return profile.Profile{Store: &credstore.Store{Dir: catalog.Dir}}, nil
 }
 
-func (g *agentGUI) apply(action string, settings guiSettings, token, node string) bool {
+func (g *agentGUI) setProfile(p profile.Profile) {
+	g.profileID, g.profileName = p.ID, p.Name
+	g.store = p.Store
+	g.settings = p.Settings
+}
+
+func (g *agentGUI) profiles() ([]profile.Profile, error) {
+	if g.catalog == nil {
+		return nil, nil
+	}
+	return g.catalog.List()
+}
+
+func (g *agentGUI) manageProfile(action, expected, target, name string, localOnly bool, settings guiSettings) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.catalog == nil || g.operation != "" || g.ctx.Err() != nil {
+		return
+	}
+	if expected != g.profileID {
+		g.message = "پروفایل انتخاب‌شده تغییر کرده است. وضعیت را به‌روزرسانی کنید."
+		return
+	}
+	var err error
+	var p profile.Profile
+	switch action {
+	case "select-profile":
+		if target == "" {
+			return
+		}
+		p, err = g.catalog.Resolve(target, false)
+		if err == nil {
+			g.setProfile(p)
+			g.message = "پروفایل باز شد."
+		}
+	case "create-profile":
+		settings, err = profileSettings(settings)
+		if err == nil {
+			p, err = g.catalog.Create(name, settings)
+		}
+		if err == nil {
+			g.setProfile(p)
+			g.message = "پروفایل محلی ساخته شد. ثبت دستگاه را جداگانه انجام دهید."
+		}
+	case "save-profile":
+		settings, err = profileSettings(settings)
+		if err == nil {
+			err = g.catalog.Update(g.profileID, func(profile.Settings) (profile.Settings, error) { return settings, nil })
+		}
+		if err == nil {
+			g.settings = settings
+			g.message = "تنظیمات پروفایل ذخیره شد."
+		}
+	case "delete-profile":
+		if !localOnly {
+			g.message = "حذف محلی را تأیید کنید. برای لغو دسترسی سرور از داشبورد استفاده کنید."
+			return
+		}
+		err = g.catalog.Delete(g.profileID)
+		if err == nil {
+			p, err = chooseGUIProfile(*g.catalog, "")
+		}
+		if err == nil {
+			g.setProfile(p)
+			g.message = "پروفایل محلی حذف شد. دسترسی روی سرور را از داشبورد مدیریت کنید."
+		}
+	}
+	if err != nil {
+		g.message = explain(err)
+	}
+}
+
+func (g *agentGUI) prepareGUIProfile(action string, settings guiSettings) (guiSettings, error) {
+	if g.catalog == nil {
+		return settings, nil
+	}
+	settings, err := profileSettings(settings)
+	if err != nil {
+		return settings, err
+	}
+	if g.profileID == "" && action != "start" {
+		p, err := g.catalog.Resolve("", true)
+		if err != nil {
+			return settings, err
+		}
+		g.setProfile(p)
+	}
+	if g.profileID != "" {
+		if err := g.catalog.Update(g.profileID, func(profile.Settings) (profile.Settings, error) { return settings, nil }); err != nil {
+			return settings, err
+		}
+	}
+	return settings, nil
+}
+
+func (g *agentGUI) commandArgs(command string) []string {
+	if g.catalog == nil {
+		return []string{command, "--config-dir", g.store.Dir}
+	}
+	args := []string{command, "--config-dir", g.catalog.Dir}
+	if g.profileID != "" {
+		args = append(args, "--profile", g.profileID)
+	}
+	return args
+}
+
+func (g *agentGUI) act(r *http.Request) bool {
+	action := r.PostFormValue("action")
+	expected := r.PostFormValue("current_profile")
+	settings := guiSettings{
+		Control: r.PostFormValue("control"), Gateway: r.PostFormValue("gateway"), Resources: r.PostFormValue("resources"),
+		AutoConnect: r.PostFormValue("auto_connect") == "yes",
+	}
+	switch action {
+	case "select-profile", "create-profile", "save-profile", "delete-profile":
+		g.manageProfile(action, expected, r.PostFormValue("profile"), r.PostFormValue("name"), r.PostFormValue("local_only") == "yes", settings)
+		return true
+	default:
+		return g.apply(action, settings, r.PostFormValue("token"), r.PostFormValue("node"), &expected)
+	}
+}
+
+func (g *agentGUI) apply(action string, settings guiSettings, token, node string, expected *string) bool {
 	switch action {
 	case "start", "stop", "enroll", "recover":
 	default:
@@ -230,6 +383,10 @@ func (g *agentGUI) apply(action string, settings guiSettings, token, node string
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.ctx.Err() != nil {
+		return true
+	}
+	if g.catalog != nil && expected != nil && *expected != g.profileID {
+		g.message = "پروفایل انتخاب‌شده تغییر کرده است. وضعیت را به‌روزرسانی کنید."
 		return true
 	}
 	if action == "stop" {
@@ -242,30 +399,37 @@ func (g *agentGUI) apply(action string, settings guiSettings, token, node string
 	if g.operation != "" {
 		return true
 	}
-	g.settings = guiSettings{
-		Control:   strings.TrimSpace(settings.Control),
-		Gateway:   strings.TrimSpace(settings.Gateway),
-		Resources: strings.TrimSpace(settings.Resources),
-	}
-	args := []string{action, "--config-dir", g.store.Dir}
+	settings.Control = strings.TrimSpace(settings.Control)
+	settings.Gateway = strings.TrimSpace(settings.Gateway)
+	settings.Resources = strings.TrimSpace(settings.Resources)
+	token = strings.TrimSpace(token)
 	g.message = ""
+	if action == "start" && settings.Gateway == "" {
+		g.message = "نشانی درگاه را وارد کنید."
+		return true
+	}
+	if action != "start" && (settings.Control == "" || token == "" || strings.ContainsAny(token, "\r\n")) {
+		g.message = "نشانی Control و توکن یک‌خطی را وارد کنید."
+		return true
+	}
+	settings, err := g.prepareGUIProfile(action, settings)
+	if err != nil {
+		g.message = explain(err)
+		return true
+	}
+	g.settings = settings
 	if action == "start" {
-		if g.settings.Gateway == "" {
-			g.message = "نشانی درگاه را وارد کنید."
-			return true
+		args := append(g.commandArgs("run"), "--gateway", settings.Gateway)
+		if settings.Resources != "" {
+			args = append(args, "--resources", settings.Resources)
 		}
 		ctx, cancel := context.WithCancel(g.ctx)
 		g.stop, g.operation = cancel, "running"
 		g.done = make(chan struct{})
-		go g.execute(ctx, cancel, []string{"run", "--config-dir", g.store.Dir, "--gateway", g.settings.Gateway, "--resources", g.settings.Resources}, "")
+		go g.execute(ctx, cancel, args, "")
 		return true
 	}
-	token = strings.TrimSpace(token)
-	if g.settings.Control == "" || token == "" || strings.ContainsAny(token, "\r\n") {
-		g.message = "نشانی Control و توکن یک‌خطی را وارد کنید."
-		return true
-	}
-	args = append(args, "--control", g.settings.Control)
+	args := append(g.commandArgs(action), "--control", settings.Control)
 	if action == "recover" {
 		args = append(args, "--node", strings.TrimSpace(node))
 	}

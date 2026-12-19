@@ -1,20 +1,17 @@
 // Package credstore keeps the node credential of this Agent on disk.
 //
-// The credential lives in a single file with mode 0600 inside a directory
-// with mode 0700. A new credential is written to a temporary file in the
-// same directory, synced and then renamed over the old file, so a failed
-// write leaves the previous credential intact.
+// Updates to a credential are published atomically with platform protection.
 package credstore
 
 import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"time"
 
+	"github.com/matricateam/matrica-agent/internal/atomicfile"
 	"github.com/matricateam/matrica-agent/internal/session"
 )
 
@@ -28,6 +25,15 @@ var ErrBusy = errors.New("another enrollment or recovery is running for this cre
 
 // ErrNotFound means no credential has been stored yet.
 var ErrNotFound = errors.New("no stored credential")
+
+var errProtection = errors.New("credential protection is unavailable or the protected credential cannot be read")
+
+type protectedRecord struct {
+	MigrationID string `json:"legacy_profile_id,omitempty"`
+	Protection  string `json:"protection"`
+	Reference   string `json:"reference,omitempty"`
+	Data        []byte `json:"data"`
+}
 
 // ErrNodeMismatch means a recovery answer named a different node than the
 // one being recovered. The stored credential is left unchanged.
@@ -58,6 +64,11 @@ func (r Record) Session() session.Credential { return session.NewCredential(r.Ex
 type Store struct {
 	Dir string
 
+	// LockFile lets profile operations share a lock across the installation.
+	LockFile string
+	// Check verifies the profile is still active after the lock is acquired.
+	Check func() error
+
 	// writeHook, when set by tests, runs after the temporary file is
 	// written and before it replaces the stored credential.
 	writeHook func(tmpPath string) error
@@ -80,75 +91,160 @@ func (s *Store) Path() string { return filepath.Join(s.Dir, fileName) }
 
 // Load returns the stored credential or ErrNotFound.
 func (s *Store) Load() (Record, error) {
-	data, err := ioutil.ReadFile(s.Path())
+	if s.Check != nil {
+		if err := s.Check(); err != nil {
+			return Record{}, err
+		}
+	}
+	r, _, err := s.load()
+	return r, err
+}
+
+func (s *Store) load() (Record, protectedRecord, error) {
+	data, err := os.ReadFile(s.Path())
 	if errors.Is(err, os.ErrNotExist) {
-		return Record{}, ErrNotFound
+		return Record{}, protectedRecord{}, ErrNotFound
 	}
 	if err != nil {
-		return Record{}, err
+		return Record{}, protectedRecord{}, err
+	}
+	defer clear(data)
+	var envelope protectedRecord
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return Record{}, envelope, errors.New("stored credential is unreadable")
+	}
+	if envelope.Protection != "" {
+		data, err = unprotect(envelope)
+		if err != nil {
+			return Record{}, envelope, err
+		}
+		defer clear(data)
 	}
 	var r Record
 	if err := json.Unmarshal(data, &r); err != nil {
-		return Record{}, fmt.Errorf("stored credential is unreadable: %w", err)
+		return Record{}, envelope, errors.New("stored credential is unreadable")
 	}
 	if r.NodeID == "" || r.CredentialID == "" || r.Secret == "" {
-		return Record{}, errors.New("stored credential is incomplete")
+		return Record{}, envelope, errors.New("stored credential is incomplete")
 	}
-	return r, nil
+	return r, envelope, nil
 }
 
-// Save stores r, replacing any previous credential atomically.
+// MigrationID reads the legacy profile marker from the same atomic record
+// as its credential. It does not decrypt the credential.
+func (s *Store) MigrationID() (string, error) {
+	data, err := os.ReadFile(s.Path())
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	defer clear(data)
+	var envelope protectedRecord
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return "", errors.New("stored credential is unreadable")
+	}
+	return envelope.MigrationID, nil
+}
+
+// Migrate publishes the marker and protected credential as one record.
+// The caller holds the lock. A resource-only installation has no credential
+// to move and publishes its profile separately.
+func (s *Store) Migrate(id string, beforeReplace func(string) error) (bool, error) {
+	r, previous, err := s.load()
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	previous.MigrationID = id
+	return true, s.write(r, previous, beforeReplace)
+}
+
+// Save replaces the previous credential atomically.
 func (s *Store) Save(r Record) error {
 	if r.NodeID == "" || r.CredentialID == "" || r.Secret == "" || r.ExpiresAt.IsZero() {
 		return errors.New("refusing to store an incomplete credential")
 	}
-	if err := s.ensureDir(); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(r, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp, err := ioutil.TempFile(s.Dir, "."+fileName+".*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	committed := false
-	defer func() {
-		if !committed {
-			os.Remove(tmpPath)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(append(data, '\n')); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if s.writeHook != nil {
-		if err := s.writeHook(tmpPath); err != nil {
+	if s.Check != nil {
+		if err := s.Check(); err != nil {
 			return err
 		}
 	}
-	if err := os.Rename(tmpPath, s.Path()); err != nil {
+	_, previous, err := s.load()
+	if err != nil && !errors.Is(err, ErrNotFound) {
 		return err
 	}
-	committed = true
-	if dir, err := os.Open(s.Dir); err == nil {
-		dir.Sync()
-		dir.Close()
+	return s.write(r, previous, s.writeHook)
+}
+
+func (s *Store) write(r Record, previous protectedRecord, hook func(string) error) error {
+	if err := s.ensureDir(); err != nil {
+		return err
+	}
+	plain, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return err
+	}
+	defer clear(plain)
+	record, err := protect(plain, &previous)
+	if err != nil {
+		return err
+	}
+	record.MigrationID = previous.MigrationID
+	newReference := record.Reference != "" && record.Reference != previous.Reference
+	data := plain
+	if record.Protection != "" {
+		data, err = json.Marshal(record)
+	} else if record.MigrationID != "" {
+		data, err = json.MarshalIndent(struct {
+			Record
+			MigrationID string `json:"legacy_profile_id"`
+		}{r, record.MigrationID}, "", "  ")
+		defer clear(data)
+	}
+	if err != nil {
+		return err
+	}
+	if err := atomicfile.Write(s.Path(), append(data, '\n'), hook); err != nil {
+		if newReference {
+			_ = forgetProtection(record)
+		}
+		return err
 	}
 	return nil
+}
+
+// Delete removes local credentials without making any server request.
+// The caller holds the installation lock.
+func (s *Store) Delete() error {
+	data, err := os.ReadFile(s.Path())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer clear(data)
+	var envelope protectedRecord
+	if json.Unmarshal(data, &envelope) == nil {
+		if err := forgetProtection(envelope); err != nil {
+			return err
+		}
+	}
+	return os.Remove(s.Path())
+}
+
+func (s *Store) prepareLock() (string, error) {
+	if s.LockFile != "" {
+		return s.LockFile, nil
+	}
+	if err := s.ensureDir(); err != nil {
+		return "", err
+	}
+	return filepath.Join(s.Dir, lockName), nil
 }
 
 func (s *Store) ensureDir() error {

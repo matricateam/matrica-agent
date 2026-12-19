@@ -16,7 +16,10 @@
     dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .55rem 1rem; margin: 0; }
     dd { margin: 0; overflow-wrap: anywhere; }
     label { display: block; margin-block: .8rem .35rem; }
-    input { box-sizing: border-box; width: 100%; padding: .62rem .7rem; border: 1px solid #80968e; border-radius: 7px; color: inherit; background: white; }
+    input, select { font: inherit; box-sizing: border-box; width: 100%; padding: .62rem .7rem; border: 1px solid #80968e; border-radius: 7px; color: inherit; background: white; }
+    input[type=checkbox] { width: auto; }
+    details { margin-top: 1rem; }
+    summary { cursor: pointer; }
     button, a.refresh { font: inherit; padding: .55rem .85rem; border: 1px solid #426960; border-radius: 7px; color: #173c34; background: #fff; }
     a.refresh { display: inline-block; margin-block-start: 1rem; text-decoration: none; }
     button.primary { color: #fff; background: #205849; border-color: #205849; }
@@ -34,6 +37,7 @@
   <section aria-labelledby="status">
     <h2 id="status">وضعیت دستگاه</h2>
     <dl>
+      {{if .ProfileName}}<dt>پروفایل باز</dt><dd><bdi>{{.ProfileName}}</bdi></dd>{{end}}
       <dt>اعتبار محلی</dt><dd>{{.Credential}}</dd>
       {{if .Node}}<dt>شناسهٔ دستگاه</dt><dd><code>{{.Node}}</code></dd>{{end}}
       <dt>Agent</dt><dd>{{if eq .Operation "running"}}در حال اجرا{{else if eq .Operation "stopping"}}در حال توقف{{else if eq .Operation "enrolling"}}در حال ثبت یا بازیابی{{else}}متوقف{{end}}</dd>
@@ -43,12 +47,41 @@
     <a class="refresh" href="{{.Path}}">به‌روزرسانی وضعیت</a>
   </section>
   <form method="post" action="{{.Path}}" autocomplete="off">
+    <input type="hidden" name="current_profile" value="{{.ProfileID}}">
+    <section aria-labelledby="profiles">
+      <h2 id="profiles">پروفایل‌های محلی</h2>
+      {{if .Profiles}}
+      <label for="profile">انتخاب پروفایل</label>
+      <select id="profile" name="profile" dir="auto">
+        {{range .Profiles}}<option value="{{.ID}}" {{if eq .ID $.ProfileID}}selected{{end}}>{{.Name}}</option>{{end}}
+      </select>
+      <div class="actions">
+        <button name="action" value="select-profile" {{if .Operation}}disabled{{end}}>بازکردن پروفایل</button>
+      </div>
+      {{end}}
+      <label for="profile-name">نام پروفایل تازه</label>
+      <input id="profile-name" name="name" dir="auto" maxlength="100">
+      <div class="actions">
+        <button name="action" value="create-profile" {{if .Operation}}disabled{{end}}>ساخت پروفایل</button>
+      </div>
+      {{if .ProfileID}}
+      <details>
+        <summary>حذف محلی پروفایل باز</summary>
+        <p>اعتبار و تنظیمات محلی «<bdi>{{.ProfileName}}</bdi>» حذف می‌شوند. برای لغو دسترسی سرور از داشبورد استفاده کنید.</p>
+        <label><input type="checkbox" name="local_only" value="yes"> حذف پروفایل محلی را تأیید می‌کنم</label>
+        <button name="action" value="delete-profile" {{if .Operation}}disabled{{end}}>حذف محلی</button>
+      </details>
+      {{end}}
+    </section>
     <section aria-labelledby="tunnel">
       <h2 id="tunnel">اجرای Agent</h2>
       <label for="gateway">نشانی Gateway</label>
       <input id="gateway" name="gateway" dir="ltr" value="{{.Gateway}}" placeholder="https://agent.example.test">
       <label for="resources">مسیر فایل Resource (اختیاری)</label>
       <input id="resources" name="resources" dir="ltr" value="{{.Resources}}">
+      {{if .ProfileID}}
+      <label><input type="checkbox" name="auto_connect" value="yes" {{if .AutoConnect}}checked{{end}}> ترجیح اتصال خودکار</label>
+      {{end}}
       <div class="actions">
         <button class="primary" name="action" value="start" {{if .Operation}}disabled{{end}}>شروع</button>
         <button name="action" value="stop" {{if ne .Operation "running"}}disabled{{end}}>توقف</button>
@@ -64,8 +97,10 @@
       <label for="node">شناسهٔ دستگاه برای بازیابی (در صورت نبود اعتبار قبلی)</label>
       <input id="node" name="node" dir="ltr">
       {{end}}
+      {{if .Node}}<p>این دستگاه ثبت شده است. برای دریافت اعتبار تازه از «بازیابی» استفاده کنید.</p>{{end}}
       <div class="actions">
-        <button name="action" value="enroll" {{if .Operation}}disabled{{end}}>ثبت با توکن</button>
+        <button name="action" value="enroll" {{if or .Operation .Node}}disabled{{end}}>ثبت با توکن</button>
+        {{if .ProfileID}}<button name="action" value="save-profile" {{if .Operation}}disabled{{end}}>ذخیرهٔ تنظیمات پروفایل</button>{{end}}
         <button name="action" value="recover" {{if .Operation}}disabled{{end}}>بازیابی</button>
       </div>
     </section>
