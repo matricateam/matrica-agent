@@ -67,8 +67,8 @@
       {{if .ProfileID}}
       <details>
         <summary>حذف محلی پروفایل باز</summary>
-        <p>اعتبار و دادهٔ محلی «<bdi>{{.ProfileName}}</bdi>» حذف می‌شوند. برای لغو دسترسی سرور از داشبورد استفاده کنید.</p>
-        <label><input type="checkbox" name="local_only" value="yes"> حذف دادهٔ محلی را تأیید می‌کنم</label>
+        <p>اعتبار و تنظیمات محلی «<bdi>{{.ProfileName}}</bdi>» حذف می‌شوند. برای لغو دسترسی سرور از داشبورد استفاده کنید.</p>
+        <label><input type="checkbox" name="local_only" value="yes"> حذف پروفایل محلی را تأیید می‌کنم</label>
         <button name="action" value="delete-profile" {{if .Operation}}disabled{{end}}>حذف محلی</button>
       </details>
       {{end}}

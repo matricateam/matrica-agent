@@ -298,13 +298,9 @@ func (c Catalog) Delete(id string) error {
 	}
 	// The tombstone makes deletion durable and prevents legacy re-import
 	// if the process exits before cleanup. A repeated delete retries cleanup.
-	if err := (&credstore.Store{Dir: dir}).Delete(); err != nil {
-		return err
-	}
-	if err := os.Remove(filepath.Join(dir, resourcesFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
+	// Resource files are caller-owned, even at the default path. Other
+	// profiles and invocations using --resources can refer to the same file.
+	return (&credstore.Store{Dir: dir}).Delete()
 }
 
 func (p Profile) ResourcePath() (string, error) {

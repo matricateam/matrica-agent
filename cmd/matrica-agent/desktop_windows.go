@@ -170,7 +170,7 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 		localOnly := false
 		if action == "delete-profile" {
 			confirmed := walk.MsgBox(window, "حذف محلی پروفایل",
-				"اعتبار و دادهٔ محلی «"+view.ProfileName+"» حذف می‌شوند. لغو دسترسی سرور از داشبورد انجام می‌شود. پروفایل محلی حذف شود؟",
+				"اعتبار و تنظیمات محلی «"+view.ProfileName+"» حذف می‌شوند. لغو دسترسی سرور از داشبورد انجام می‌شود. پروفایل محلی حذف شود؟",
 				walk.MsgBoxYesNo|walk.MsgBoxIconWarning|walk.MsgBoxDefButton2)
 			if confirmed != walk.DlgCmdYes {
 				return

@@ -150,12 +150,33 @@ func TestLegacyMigrationRetriesWithoutLosingDataAndExportsRollback(t *testing.T)
 	if _, err := p.Store.Load(); err != nil {
 		t.Fatalf("export changed the current installation: %v", err)
 	}
+	sharedPath := filepath.Join(root, resourcesFile)
+	second, err := c.Create("Uses legacy Resources", Settings{Resources: sharedPath})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := c.Delete(p.ID); err != nil {
 		t.Fatal(err)
 	}
-	if profiles, err := c.List(); err != nil || len(profiles) != 0 {
-		t.Fatalf("deleted legacy data were reimported: %v", err)
+	if _, err := os.Stat(p.Store.Path()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("deleted legacy credential is still on disk: %v", err)
 	}
+	reopened, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profiles, err := reopened.List(); err != nil || len(profiles) != 1 || profiles[0].ID != second.ID {
+		t.Fatalf("expected only the surviving profile after removal: %v", err)
+	}
+	survivor, err := reopened.Resolve(second.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := survivor.ResourcePath()
+	if err != nil || path != sharedPath {
+		t.Fatalf("reopened profile did not retain the shared Resource path: %v", err)
+	}
+	verifyFile(t, path, resource)
 }
 
 func fixtureCredential(node string) credstore.Record {
