@@ -57,6 +57,7 @@ type agentGUI struct {
 	operation string
 	message   string
 	stop      context.CancelFunc
+	exit      context.CancelFunc
 	done      chan struct{}
 }
 
@@ -73,6 +74,7 @@ func runBrowserGUI(ctx context.Context, args []string, stdout, stderr io.Writer,
 	flags.StringVar(&settings.Resources, "resources", "", "مسیر فایل JSON سرویس‌های محلی")
 	dir := flags.String("config-dir", "", "پوشهٔ نگه‌داری اعتبار")
 	noBrowser := flags.Bool("no-browser", false, "فقط نشانی رابط را نمایش بده")
+	noTray := flags.Bool("no-tray", false, "آیکون System Tray را نمایش نده")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -100,7 +102,11 @@ func runBrowserGUI(ctx context.Context, args []string, stdout, stderr io.Writer,
 	defer cancel()
 	gui := &agentGUI{
 		ctx: ctx, runner: runner, now: now, store: store, host: listener.Addr().String(),
-		path: "/" + hex.EncodeToString(nonce[:]) + "/", settings: settings,
+		path: "/" + hex.EncodeToString(nonce[:]) + "/", settings: settings, exit: cancel,
+	}
+	if !*noTray {
+		stopTray := startTray(ctx, gui, "http://"+gui.host+gui.path, cancel)
+		defer stopTray()
 	}
 	server := &http.Server{
 		Handler: gui, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
@@ -223,13 +229,24 @@ func (g *agentGUI) act(r *http.Request) bool {
 
 func (g *agentGUI) apply(action string, settings guiSettings, token, node string) bool {
 	switch action {
-	case "start", "stop", "enroll", "recover":
+	case "start", "stop", "enroll", "recover", "reset", "exit":
 	default:
 		return false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.ctx.Err() != nil {
+		return true
+	}
+	if action == "exit" {
+		g.message = "در حال توقف و خروج…"
+		if g.stop != nil {
+			g.operation = "stopping"
+			g.stop()
+		}
+		if g.exit != nil {
+			g.exit()
+		}
 		return true
 	}
 	if action == "stop" {
@@ -249,6 +266,14 @@ func (g *agentGUI) apply(action string, settings guiSettings, token, node string
 	}
 	args := []string{action, "--config-dir", g.store.Dir}
 	g.message = ""
+	if action == "reset" {
+		if err := g.store.Clear(); err != nil {
+			g.message = explain(err)
+		} else {
+			g.message = "اعتبار محلی پاک شد. اکنون می‌توانید دستگاه را دوباره ثبت کنید."
+		}
+		return true
+	}
 	if action == "start" {
 		if g.settings.Gateway == "" {
 			g.message = "نشانی درگاه را وارد کنید."
