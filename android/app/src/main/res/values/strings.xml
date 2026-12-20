@@ -1,0 +1,119 @@
+<resources>
+    <string name="app_name">Matrica Agent</string>
+
+    <!-- Navigation Tabs -->
+    <string name="tab_status">وضعیت دستگاه</string>
+    <string name="tab_runner">اجرای Agent</string>
+    <string name="tab_enroll">ثبت و بازیابی</string>
+
+    <!-- Top Bar & Common -->
+    <string name="subtitle_native_agent">کنترلر بومی تونل و اعتبار دستگاه</string>
+    <string name="action_refresh_status">به‌روزرسانی وضعیت</string>
+    <string name="action_copy">کپی</string>
+    <string name="action_copied_node_id">شناسهٔ دستگاه کپی شد</string>
+    <string name="action_copied_pairing_code">کد تطبیق کپی شد</string>
+    <string name="action_cancel">انصراف</string>
+    <string name="action_save">ذخیره</string>
+    <string name="action_delete">حذف</string>
+    <string name="action_edit">ویرایش</string>
+    <string name="action_clear_logs">پاک کردن لاگ</string>
+
+    <!-- Agent States -->
+    <string name="state_running">در حال اجرا</string>
+    <string name="state_stopping">در حال توقف</string>
+    <string name="state_enrolling">در حال ثبت یا بازیابی</string>
+    <string name="state_stopped">متوقف</string>
+
+    <!-- Status Section -->
+    <string name="section_device_status">وضعیت دستگاه</string>
+    <string name="label_local_credential">اعتبار محلی</string>
+    <string name="label_node_id">شناسهٔ دستگاه</string>
+    <string name="label_agent_state">وضعیت Agent</string>
+    <string name="label_credential_expiry">انقضای اعتبار</string>
+    <string name="label_data_dir">مسیر داده</string>
+    <string name="label_binary_status">فایل اجرایی بومی</string>
+    <string name="credential_present">موجود و معتبر</string>
+    <string name="credential_expired">منقضی شده</string>
+    <string name="credential_missing">ثبت نشده</string>
+    <string name="binary_ready">آمادهٔ اجرا (arm64-v8a)</string>
+    <string name="binary_missing">یافت نشد (libmatrica_agent.so)</string>
+    <string name="binary_missing_hint">فایل اجرایی کامپایل‌شدهٔ Go را در app/src/main/jniLibs/arm64-v8a/libmatrica_agent.so قرار دهید و APK را دوباره بسازید.</string>
+
+    <!-- Tunnel Runner Section -->
+    <string name="section_tunnel_runner">اجرای Agent</string>
+    <string name="label_gateway_url">نشانی Gateway</string>
+    <string name="placeholder_gateway_url">https://agent.example.test</string>
+    <string name="action_start">شروع</string>
+    <string name="action_stop">توقف</string>
+    <string name="error_invalid_gateway_url">نشانی Gateway باید با https:// آغاز شود (یا http:// برای localhost/127.0.0.1).</string>
+    <string name="error_not_enrolled_for_run">ابتدا دستگاه را در بخش «ثبت و بازیابی» ثبت کنید.</string>
+
+    <!-- Battery Optimization Banner -->
+    <string name="battery_opt_title">بهینه‌سازی باتری فعال است</string>
+    <string name="battery_opt_desc">برای پایداری تونل هنگام قفل شدن صفحه، محدودیت باتری را برای Matrica Agent غیرفعال کنید.</string>
+    <string name="battery_opt_action">غیرفعال‌سازی محدودیت باتری</string>
+    <string name="battery_opt_ok">محدودیت باتری غیرفعال است (آماده برای اجرای مداوم)</string>
+
+    <!-- Resources Section -->
+    <string name="section_resources">منابع محلی (resources.json)</string>
+    <string name="action_add_resource">افزودن Resource</string>
+    <string name="empty_resources_title">هنوز Resource محلی تعریف نشده است</string>
+    <string name="empty_resources_desc">بدون Resource، تونل فقط اتصال پایه را برقرار می‌کند. برای هدایت ترافیک محلی، یک Resource اضافه کنید.</string>
+    <string name="dialog_add_resource_title">افزودن Resource محلی</string>
+    <string name="dialog_edit_resource_title">ویرایش Resource محلی</string>
+    <string name="label_resource_id">شناسهٔ Resource</string>
+    <string name="placeholder_resource_id">res_api_01</string>
+    <string name="label_resource_url">نشانی محلی (URL)</string>
+    <string name="placeholder_resource_url">http://127.0.0.1:8080</string>
+    <string name="label_resource_health_path">مسیر سلامت (اختیاری)</string>
+    <string name="placeholder_resource_health_path">/ready</string>
+    <string name="error_resource_id_required">شناسهٔ Resource الزامی است.</string>
+    <string name="error_resource_url_invalid">نشانی محلی باید با http:// یا https:// شروع شود.</string>
+    <string name="error_resource_health_path_invalid">مسیر سلامت باید با / شروع شود یا خالی باشد.</string>
+
+    <!-- Logs Section -->
+    <string name="section_logs">خروجی زنده (پاک‌سازی‌شده)</string>
+    <string name="empty_logs_hint">خروجی پردازه‌های Agent پس از اجرا در اینجا نمایش داده می‌شود. توکن‌ها هرگز ثبت نمی‌شوند.</string>
+
+    <!-- Enroll & Recover Section -->
+    <string name="section_enroll_recover">ثبت یا بازیابی دستگاه</string>
+    <string name="label_control_url">نشانی Control Plane</string>
+    <string name="placeholder_control_url">https://control.example.test</string>
+    <string name="label_token">توکن ثبت یا بازیابی</string>
+    <string name="placeholder_token">توکن یک‌بارمصرف داشبورد</string>
+    <string name="label_recovery_node_id">شناسهٔ دستگاه برای بازیابی (در صورت نبود اعتبار قبلی)</string>
+    <string name="placeholder_recovery_node_id">node_...</string>
+    <string name="action_enroll_token">ثبت با توکن</string>
+    <string name="action_enroll_headless">ثبت با کد تطبیق (Headless)</string>
+    <string name="action_recover">بازیابی</string>
+    <string name="action_reset_credential">پاک کردن اعتبار محلی (ثبت جدید)</string>
+    <string name="enrolled_notice">این دستگاه ثبت شده است. برای اعتبار تازه از «بازیابی»، یا پس از حذف در پنل از «پاک کردن اعتبار محلی» استفاده کنید.</string>
+    <string name="pairing_code_title">کد تطبیق دستگاه (Headless)</string>
+    <string name="pairing_code_waiting">این کد را در داشبورد تأیید کنید. Agent منتظر تأیید است…</string>
+    <string name="action_cancel_headless">لغو انتظار</string>
+    <string name="error_invalid_control_url">نشانی Control Plane باید HTTPS باشد (فقط localhost/127.0.0.1 با HTTP مجاز است).</string>
+    <string name="error_token_required">لطفاً توکن ثبت یا بازیابی را وارد کنید.</string>
+
+    <!-- Reset Confirmation Dialog -->
+    <string name="dialog_reset_title">پاک کردن اعتبار محلی</string>
+    <string name="dialog_reset_body">با حذف فایل credential.json، این دستگاه دیگر به شناسهٔ قبلی متصل نخواهد شد و باید دوباره ثبت یا بازیابی شود. آیا مطمئن هستید؟</string>
+    <string name="dialog_reset_confirm">حذف اعتبار محلی</string>
+
+    <!-- Notification -->
+    <string name="notification_channel_name">سرویس تونل Matrica Agent</string>
+    <string name="notification_channel_desc">اعلان پایدار برای نمایش وضعیت اجرای تونل Matrica Agent در پس‌زمینه</string>
+    <string name="notification_title">Matrica Agent</string>
+    <string name="notification_text_running">تونل در حال اجرا است</string>
+    <string name="notification_text_stopping">در حال توقف تونل…</string>
+    <string name="notification_text_stopped">متوقف شده است</string>
+    <string name="notification_action_stop">توقف</string>
+
+    <!-- Content Descriptions -->
+    <string name="cd_copy_node_id">کپی کردن شناسه دستگاه</string>
+    <string name="cd_copy_pairing_code">کپی کردن کد تطبیق</string>
+    <string name="cd_toggle_token_visibility">نمایش یا مخفی کردن توکن</string>
+    <string name="cd_edit_resource">ویرایش Resource</string>
+    <string name="cd_delete_resource">حذف Resource</string>
+    <string name="cd_clear_logs">پاک کردن لاگ‌ها</string>
+    <string name="cd_refresh_status">به‌روزرسانی وضعیت دستگاه</string>
+</resources>

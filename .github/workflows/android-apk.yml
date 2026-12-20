@@ -1,0 +1,114 @@
+name: Android APK
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'android/**'
+      - 'cmd/matrica-agent/**'
+      - 'internal/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/android-apk.yml'
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.11'
+
+      - name: Determine version
+        id: meta
+        run: |
+          version="dev-${GITHUB_SHA:0:12}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version="$GITHUB_REF_NAME"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build Go agent binary for android/arm64
+        env:
+          CGO_ENABLED: '0'
+          GOOS: android
+          GOARCH: arm64
+        run: |
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          go build -mod=readonly -trimpath \
+            -ldflags "-X main.version=${{ steps.meta.outputs.version }} -X main.revision=${GITHUB_SHA}" \
+            -o android/app/src/main/jniLibs/arm64-v8a/libmatrica_agent.so \
+            ./cmd/matrica-agent
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/libmatrica_agent.so
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Accept Android SDK licenses
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+
+      - name: Prepare Gradle wrapper
+        run: |
+          sed -i 's/\r$//' android/gradlew
+          chmod +x android/gradlew
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Run unit tests and build Debug APK
+        working-directory: android
+        env:
+          ANDROID_VERSION_NAME: ${{ steps.meta.outputs.version }}
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
+        run: ./gradlew testDebugUnitTest assembleDebug --stacktrace
+
+      - name: Build Signed Release APK (when keystore secret is configured)
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_VERSION_NAME: ${{ steps.meta.outputs.version }}
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
+        run: |
+          if [[ -z "$ANDROID_KEYSTORE_BASE64" ]]; then
+            echo "ANDROID_KEYSTORE_BASE64 secret not set; skipping signed release APK."
+            exit 0
+          fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          KEYSTORE_PATH="$RUNNER_TEMP/release.jks" ./gradlew assembleRelease --stacktrace
+          rm -f "$RUNNER_TEMP/release.jks"
+
+      - name: Package APK artifacts
+        run: |
+          mkdir -p "$RUNNER_TEMP/android-out"
+          cp android/app/build/outputs/apk/debug/app-debug.apk \
+            "$RUNNER_TEMP/android-out/matrica-agent-${{ steps.meta.outputs.version }}-android-arm64-debug.apk"
+          if [[ -f android/app/build/outputs/apk/release/app-release.apk ]]; then
+            cp android/app/build/outputs/apk/release/app-release.apk \
+              "$RUNNER_TEMP/android-out/matrica-agent-${{ steps.meta.outputs.version }}-android-arm64-release.apk"
+          fi
+          (
+            cd "$RUNNER_TEMP/android-out"
+            sha256sum matrica-agent-*.apk > SHA256SUMS-android
+          )
+          ls -lh "$RUNNER_TEMP/android-out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: matrica-agent-android-apk
+          path: ${{ runner.temp }}/android-out
+          if-no-files-found: error
