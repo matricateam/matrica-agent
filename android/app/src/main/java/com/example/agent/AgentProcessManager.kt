@@ -96,7 +96,7 @@ class AgentProcessManager private constructor(context: Context) {
      * Runs `status --config-dir <DIR>` when the native binary is present, and combines it with
      * non-secret metadata from local `credential.json`.
      */
-    suspend fun refreshStatus(): DeviceStatus = withContext(Dispatchers.IO) {
+    suspend fun refreshStatus(preserveMessage: Boolean = false): DeviceStatus = withContext(Dispatchers.IO) {
         ensurePrivateDir(configDir)
         val binaryReady = isBinaryAvailable()
         val localMeta = inspectLocalCredentialFile()
@@ -165,8 +165,12 @@ class AgentProcessManager private constructor(context: Context) {
             _state.update { current ->
                 current.copy(
                     status = updatedStatus,
-                    statusMessage = combined.ifBlank {
-                        if (exitCode == 0) "وضعیت دستگاه به‌روزرسانی شد." else "خروجی status با کد $exitCode پایان یافت."
+                    statusMessage = if (preserveMessage && current.statusMessage.isNotBlank()) {
+                        current.statusMessage
+                    } else {
+                        combined.ifBlank {
+                            if (exitCode == 0) "وضعیت دستگاه به‌روزرسانی شد." else "خروجی status با کد $exitCode پایان یافت."
+                        }
                     }
                 )
             }
@@ -278,7 +282,7 @@ class AgentProcessManager private constructor(context: Context) {
                     statusMessage = message
                 )
             }
-            refreshStatus()
+            refreshStatus(preserveMessage = true)
 
             if (exitCode == 0) Result.success(message) else Result.failure(IllegalStateException(message))
         } catch (e: Exception) {
@@ -384,7 +388,7 @@ class AgentProcessManager private constructor(context: Context) {
                     statusMessage = message
                 )
             }
-            refreshStatus()
+            refreshStatus(preserveMessage = true)
 
             if (exitCode == 0) Result.success(message) else Result.failure(IllegalStateException(message))
         } catch (e: Exception) {
@@ -513,7 +517,7 @@ class AgentProcessManager private constructor(context: Context) {
                     statusMessage = message
                 )
             }
-            refreshStatus()
+            refreshStatus(preserveMessage = true)
 
             if (exitCode == 0) Result.success(message) else Result.failure(IllegalStateException(message))
         } catch (e: Exception) {
@@ -604,7 +608,7 @@ class AgentProcessManager private constructor(context: Context) {
                         statusMessage = stopMsg
                     )
                 }
-                refreshStatus()
+                refreshStatus(preserveMessage = true)
                 onProcessStopped(exitCode)
             }
             true
@@ -679,7 +683,7 @@ class AgentProcessManager private constructor(context: Context) {
             val msg = "اعتبار محلی (credential.json) با موفقیت پاک شد."
             appendLog(LogStream.SYSTEM, msg)
             _state.update { it.copy(statusMessage = msg) }
-            refreshStatus()
+            refreshStatus(preserveMessage = true)
             Result.success(msg)
         } finally {
             operationMutex.unlock()

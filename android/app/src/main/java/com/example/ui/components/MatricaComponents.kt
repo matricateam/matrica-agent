@@ -76,6 +76,7 @@ import com.example.ui.theme.MatricaSecondaryText
 import com.example.ui.theme.MatricaSurface
 import com.example.ui.theme.MatricaTextPrimary
 import com.example.ui.theme.MatricaTextSecondary
+import com.example.ui.theme.EstedadFontFamily
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.StatusErrorBg
 import com.example.ui.theme.StatusErrorBorder
@@ -463,7 +464,6 @@ fun LogConsoleCard(
     maxHeightDp: Int = 220
 ) {
     val verticalScroll = rememberScrollState()
-    val horizontalScroll = rememberScrollState()
 
     LaunchedEffect(logs.size) {
         if (logs.isNotEmpty()) {
@@ -513,8 +513,7 @@ fun LogConsoleCard(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .verticalScroll(verticalScroll)
-                            .horizontalScroll(horizontalScroll),
+                            .verticalScroll(verticalScroll),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         logs.forEach { entry ->
@@ -524,6 +523,7 @@ fun LogConsoleCard(
                                 LogStream.STDOUT -> TerminalText
                             }
                             Row(
+                                modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.Top
                             ) {
@@ -538,12 +538,13 @@ fun LogConsoleCard(
                                 )
                                 Text(
                                     text = entry.message,
+                                    modifier = Modifier.weight(1f),
                                     style = TextStyle(
-                                        fontFamily = MonoFontFamily,
+                                        fontFamily = EstedadFontFamily,
                                         fontSize = 11.5.sp,
-                                        lineHeight = 16.sp,
+                                        lineHeight = 18.sp,
                                         color = lineColor,
-                                        textDirection = TextDirection.Ltr
+                                        textDirection = TextDirection.Content
                                     )
                                 )
                             }
