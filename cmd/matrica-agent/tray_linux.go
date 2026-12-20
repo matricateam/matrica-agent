@@ -10,13 +10,27 @@ import (
 	"image/png"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/systray"
+	"github.com/godbus/dbus/v5"
 )
 
-func startTray(ctx context.Context, gui *agentGUI, url string, cancel context.CancelFunc) func() {
+func sessionBusAvailable() bool {
 	if os.Getenv("DBUS_SESSION_BUS_ADDRESS") == "" {
+		return false
+	}
+	conn, err := dbus.ConnectSessionBus()
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+func startTray(ctx context.Context, gui *agentGUI, url string, cancel context.CancelFunc) func() {
+	if !sessionBusAvailable() {
 		return func() {}
 	}
 	const title = "Matrica Agent"
@@ -24,8 +38,10 @@ func startTray(ctx context.Context, gui *agentGUI, url string, cancel context.Ca
 	var (
 		start, end func()
 		once       sync.Once
+		ready      atomic.Bool
 	)
 	onReady := func() {
+		ready.Store(true)
 		if icon := trayIconPNG(); len(icon) > 0 {
 			systray.SetIcon(icon)
 		}
@@ -100,7 +116,9 @@ func startTray(ctx context.Context, gui *agentGUI, url string, cancel context.Ca
 	return func() {
 		once.Do(func() {
 			stopLoop()
-			end()
+			if ready.Load() && end != nil {
+				end()
+			}
 		})
 	}
 }
