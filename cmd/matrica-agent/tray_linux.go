@@ -10,12 +10,13 @@ import (
 	"image/png"
 	"os"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"fyne.io/systray"
 	"github.com/godbus/dbus/v5"
 )
+
+var checkSessionBus = sessionBusAvailable
 
 func sessionBusAvailable() bool {
 	if os.Getenv("DBUS_SESSION_BUS_ADDRESS") == "" {
@@ -29,8 +30,20 @@ func sessionBusAvailable() bool {
 	return true
 }
 
+// safeEnd invokes fyne.io/systray's shutdown hook while guarding against its
+// nil-connection panic when nativeStart returns early after a D-Bus failure.
+func safeEnd(end func()) {
+	if end == nil {
+		return
+	}
+	defer func() {
+		_ = recover()
+	}()
+	end()
+}
+
 func startTray(ctx context.Context, gui *agentGUI, url string, cancel context.CancelFunc) func() {
-	if !sessionBusAvailable() {
+	if !checkSessionBus() {
 		return func() {}
 	}
 	const title = "Matrica Agent"
@@ -38,10 +51,8 @@ func startTray(ctx context.Context, gui *agentGUI, url string, cancel context.Ca
 	var (
 		start, end func()
 		once       sync.Once
-		ready      atomic.Bool
 	)
 	onReady := func() {
-		ready.Store(true)
 		if icon := trayIconPNG(); len(icon) > 0 {
 			systray.SetIcon(icon)
 		}
@@ -116,9 +127,7 @@ func startTray(ctx context.Context, gui *agentGUI, url string, cancel context.Ca
 	return func() {
 		once.Do(func() {
 			stopLoop()
-			if ready.Load() && end != nil {
-				end()
-			}
+			safeEnd(end)
 		})
 	}
 }
