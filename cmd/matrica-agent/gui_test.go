@@ -55,8 +55,16 @@ func TestGUIEnrollmentAndRequestIsolation(t *testing.T) {
 		return w
 	}
 	localOrigin := "http://" + gui.host
+	pageResponse := httptest.NewRecorder()
+	gui.ServeHTTP(pageResponse, httptest.NewRequest(http.MethodGet, localOrigin+gui.path, nil))
+	if got := pageResponse.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Fatalf("form page referrer policy = %q, want same-origin", got)
+	}
 	if got := post(gui.host, gui.path, "https://other.example").Code; got != http.StatusForbidden {
 		t.Fatalf("cross-origin response = %d", got)
+	}
+	if got := post(gui.host, gui.path, "null").Code; got != http.StatusForbidden {
+		t.Fatalf("null origin response = %d", got)
 	}
 	if got := post("other.example", gui.path, localOrigin).Code; got != http.StatusNotFound {
 		t.Fatalf("foreign Host response = %d", got)
