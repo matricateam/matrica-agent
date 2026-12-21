@@ -142,6 +142,8 @@ func openGUI(url string) {
 		cmd = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", url)
 	case "linux":
 		cmd = exec.Command("xdg-open", url)
+	case "darwin":
+		cmd = exec.Command("/usr/bin/open", url)
 	default:
 		return
 	}
