@@ -4,6 +4,7 @@
 | --- | --- | --- |
 | Linux | amd64، arm64 | کرنل 5.4؛ برای سرویس کاربری، توزیع دارای systemd |
 | Windows | amd64، arm64 | Windows 11؛ Windows Server 2022 روی amd64 |
+| macOS | arm64 (Apple Silicon)، amd64 (Intel) | macOS 12 Monterey |
 | Android | arm64 | Android 10، با نسخهٔ رسمی Termux و فضای خصوصی برنامه |
 
 ## دریافت و اعتبارسنجی
@@ -31,9 +32,9 @@ matrica-agent recover --config-dir DIR --control https://control.example.test
 
 در پنجره می‌توانید دستگاه را ثبت یا بازیابی کنید، فایل Resource را انتخاب کنید و Tunnel را شروع یا متوقف کنید. «خروج (Exit)» و دکمهٔ بستن پنجره ابتدا Tunnel همان نشست را متوقف می‌کنند. برای تأیید اتصال دستگاه، داشبورد را بررسی کنید.
 
-## رابط مرورگر محلی Windows و Linux
+## رابط مرورگر محلی Windows، Linux و macOS
 
-برای اجرای رابط، در Linux فرمان `matrica-agent gui --config-dir DIR` و در Windows فرمان `.\matrica-agent.exe gui --config-dir DIR` را اجرا کنید. همان `DIR` نصب را بدهید. اگر مرورگر خودکار باز نشد، نشانی چاپ‌شده را در مرورگر همان دستگاه باز کنید.
+برای اجرای رابط، در Linux و macOS فرمان `matrica-agent gui --config-dir DIR` و در Windows فرمان `.\matrica-agent.exe gui --config-dir DIR` را اجرا کنید. همان `DIR` نصب را بدهید. اگر مرورگر خودکار باز نشد، نشانی چاپ‌شده را در مرورگر همان دستگاه باز کنید. با `--no-browser` می‌توانید فقط نشانی را در ترمینال بگیرید.
 
 در بخش ثبت، نشانی Control Plane و توکن یک‌بارمصرف داشبورد را وارد کنید. برای بازیابی دستگاهی که دیگر اعتبار محلی ندارد، شناسهٔ Node را هم وارد کنید. سپس نشانی Gateway و در صورت نیاز مسیر فایل `resources.json` را بدهید و «شروع» را بزنید. «به‌روزرسانی وضعیت» نتیجهٔ عملیات را نشان می‌دهد. اتصال واقعی را در داشبورد بررسی کنید.
 
@@ -83,6 +84,24 @@ run --gateway https://agent.example.test --config-dir "C:\Users\USER\AppData\Loc
 
 در Settings محدودیت زمان اجرا را بردارید و اجرای هم‌زمان را روی `Do not start a new instance` بگذارید. در دستگاه باتری‌دار شرایط برق Task را متناسب با اجرای دمو تنظیم کنید. `Start-ScheduledTask -TaskName 'Matrica Agent'` اجرا را آغاز می‌کند و `Stop-ScheduledTask -TaskName 'Matrica Agent'` آن را متوقف می‌کند. برای راه‌اندازی مجدد یا ارتقا، پس از توقف کامل Task، در صورت ارتقا فایل اجرایی را جایگزین کنید و Task را دوباره شروع کنید.
 
+## macOS
+
+برای پنجرهٔ مستقل، بستهٔ `macos-desktop-arm64.zip` روی Apple Silicon یا `macos-desktop-amd64.zip` روی Intel را بگیرید. پس از تطبیق SHA-256 بسته با `SHA256SUMS`، آن را باز کنید و `Matrica Agent.app` را در Finder اجرا کنید. چون بستهٔ فعلی امضای ad-hoc دارد، در اولین اجرا ممکن است Gatekeeper آن را مسدود کند؛ در این حالت روی `Matrica Agent.app` راست‌کلیک کرده و `Open` را بزنید یا پیش از اجرا فرمان `xattr -dr com.apple.quarantine "/path/to/Matrica Agent.app"` را اجرا کنید. پنجره از همان فرم محلی فارسی برای ثبت، بازیابی و کنترل تونل استفاده می‌کند. با بستن پنجره یا زدن `⌘Q`، تونلِ همان نشست و برنامه بسته می‌شوند.
+
+برای ساخت بستهٔ آزمایشی، در checkout تمیز روی macOS دارای Xcode Command Line Tools دستور `bash scripts/build-macos-app.sh vX.Y.Z /path/outside/checkout` را اجرا کنید. گردش ساخت فعلی بسته را با امضای ad-hoc می‌سازد. توزیع عمومی با Developer ID و notarization به تنظیم جداگانه نیاز دارد.
+
+برای اجرای خط فرمان، خروجی `darwin-arm64` یا `darwin-amd64` را بگیرید و SHA-256 را بررسی کنید. نمونه برای Apple Silicon است:
+
+```bash
+shasum -a 256 matrica-agent-vX.Y.Z-darwin-arm64
+mkdir -p "$HOME/.local/bin"
+install -m 755 matrica-agent-vX.Y.Z-darwin-arm64 "$HOME/.local/bin/matrica-agent"
+"$HOME/.local/bin/matrica-agent" version
+"$HOME/.local/bin/matrica-agent" gui
+```
+
+فرمان CLI با `gui` رابط را در مرورگر پیش‌فرض باز می‌کند. CLI و برنامهٔ دسکتاپ از `~/.config/matrica-agent` یا مسیر تعیین‌شده با `XDG_CONFIG_HOME` استفاده می‌کنند. اگر نصب قبلی مسیر اختصاصی دارد، همان مسیر را با `--config-dir` بدهید. برای اجرای یک نمونهٔ تازه از برنامهٔ دسکتاپ با مسیر اختصاصی (بدون تداخل با نمونهٔ در حال اجرا) از `open -n -a '/path/to/Matrica Agent.app' --args --config-dir DIR` یا اجرای مستقیم `'/path/to/Matrica Agent.app/Contents/MacOS/matrica-agent' --config-dir DIR` استفاده کنید.
+
 ## Android
 
 در [Termux رسمی](https://github.com/termux/termux-app#installation)، با `uname -m` معماری `aarch64` را بررسی کنید. فایل Android را به فضای خصوصی Termux منتقل و با `install -Dm755 FILE "$HOME/bin/matrica-agent"` نصب کنید. با `install -d -m700 "$HOME/.config/matrica-agent"` پوشهٔ داده را بسازید و همان مسیر را برای همهٔ فرمان‌ها بدهید. اعتبار و فایل اجرایی را در حافظهٔ مشترک Android قرار ندهید. حذف برنامه یا پاک کردن دادهٔ Termux این مسیر را حذف می‌کند و بازیابی همان Node لازم می‌شود.
@@ -104,6 +123,7 @@ run --gateway https://agent.example.test --config-dir "C:\Users\USER\AppData\Loc
 | --- | --- | --- | --- | --- | --- | --- |
 | Linux | | | | | | |
 | Windows | | | | | | |
+| macOS | | | | | | |
 | Android | | | | | | |
 
 شواهد را به [Agent #19](https://github.com/matricateam/matrica-agent/issues/19) و [Infra #9](https://github.com/matricateam/matrica-infra/issues/9) پیوند دهید.

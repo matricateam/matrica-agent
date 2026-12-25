@@ -20,7 +20,7 @@ stage=$(mktemp -d)
 manifest=
 trap 'if [[ -n "$manifest" ]]; then rm -f -- "$manifest"; fi; rm -rf -- "$stage"' EXIT
 
-for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64 android/arm64; do
+for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64 darwin/amd64 darwin/arm64 android/arm64; do
     os=${target%/*}
     arch=${target#*/}
     asset="matrica-agent-$version-$os-$arch"

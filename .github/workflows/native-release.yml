@@ -46,9 +46,58 @@ jobs:
       - run: go test ./...
       - run: go test -tags desktop ./cmd/matrica-agent
 
+  macos-test:
+    needs: build
+    strategy:
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: amd64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.11'
+      - run: go test ./...
+      - run: go test -tags desktop ./cmd/matrica-agent
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-agent
+          path: ${{ runner.temp }}/native
+      - name: Verify macOS artifact
+        working-directory: ${{ runner.temp }}/native
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          shasum -a 256 --check SHA256SUMS
+          version="dev-${GITHUB_SHA:0:12}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version="$GITHUB_REF_NAME"
+          fi
+          asset="matrica-agent-$version-darwin-$ARCH"
+          chmod +x "$asset"
+          "./$asset" version | grep -Fx "matrica-agent $version ($GITHUB_SHA) darwin/$ARCH"
+      - name: Build the macOS app
+        env:
+          OUTPUT_DIR: ${{ runner.temp }}/macos-app
+        run: |
+          version="dev-${GITHUB_SHA:0:12}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version="$GITHUB_REF_NAME"
+          fi
+          bash scripts/build-macos-app.sh "$version" "$OUTPUT_DIR"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-app-${{ matrix.arch }}
+          path: ${{ runner.temp }}/macos-app/*.zip
+          if-no-files-found: error
+
   release:
     if: github.ref_type == 'tag'
-    needs: [build, windows-test]
+    needs: [build, windows-test, macos-test]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -57,10 +106,16 @@ jobs:
         with:
           name: native-agent
           path: native
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: macos-app-*
+          merge-multiple: true
+          path: native
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           cd native
+          sha256sum matrica-agent-*-macos-desktop-*.zip >> SHA256SUMS
           sha256sum --check SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes ./*
