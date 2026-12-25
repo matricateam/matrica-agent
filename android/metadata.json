@@ -1,0 +1,6 @@
+{
+  "name": "Matrica Agent",
+  "description": "Native Android controller and background tunnel runner for Matrica Agent.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
