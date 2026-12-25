@@ -86,7 +86,7 @@ run --gateway https://agent.example.test --config-dir "C:\Users\USER\AppData\Loc
 
 ## macOS
 
-برای پنجرهٔ مستقل، بستهٔ `macos-desktop-arm64.zip` روی Apple Silicon یا `macos-desktop-amd64.zip` روی Intel را بگیرید. پس از تطبیق SHA-256 بسته با `SHA256SUMS`، آن را باز کنید و `Matrica Agent.app` را در Finder اجرا کنید. پنجره از همان فرم محلی فارسی برای ثبت، بازیابی و کنترل تونل استفاده می‌کند. با بستن پنجره یا زدن `⌘Q`، تونلِ همان نشست و برنامه بسته می‌شوند.
+برای پنجرهٔ مستقل، بستهٔ `macos-desktop-arm64.zip` روی Apple Silicon یا `macos-desktop-amd64.zip` روی Intel را بگیرید. پس از تطبیق SHA-256 بسته با `SHA256SUMS`، آن را باز کنید و `Matrica Agent.app` را در Finder اجرا کنید. چون بستهٔ فعلی امضای ad-hoc دارد، در اولین اجرا ممکن است Gatekeeper آن را مسدود کند؛ در این حالت روی `Matrica Agent.app` راست‌کلیک کرده و `Open` را بزنید یا پیش از اجرا فرمان `xattr -dr com.apple.quarantine "/path/to/Matrica Agent.app"` را اجرا کنید. پنجره از همان فرم محلی فارسی برای ثبت، بازیابی و کنترل تونل استفاده می‌کند. با بستن پنجره یا زدن `⌘Q`، تونلِ همان نشست و برنامه بسته می‌شوند.
 
 برای ساخت بستهٔ آزمایشی، در checkout تمیز روی macOS دارای Xcode Command Line Tools دستور `bash scripts/build-macos-app.sh vX.Y.Z /path/outside/checkout` را اجرا کنید. گردش ساخت فعلی بسته را با امضای ad-hoc می‌سازد. توزیع عمومی با Developer ID و notarization به تنظیم جداگانه نیاز دارد.
 
@@ -100,7 +100,7 @@ install -m 755 matrica-agent-vX.Y.Z-darwin-arm64 "$HOME/.local/bin/matrica-agent
 "$HOME/.local/bin/matrica-agent" gui
 ```
 
-فرمان CLI با `gui` رابط را در مرورگر پیش‌فرض باز می‌کند. CLI و برنامهٔ دسکتاپ از `~/.config/matrica-agent` یا مسیر تعیین‌شده با `XDG_CONFIG_HOME` استفاده می‌کنند. اگر نصب قبلی مسیر اختصاصی دارد، همان مسیر را با `--config-dir` بدهید. برای برنامهٔ دسکتاپ می‌توانید از `open -a '/path/to/Matrica Agent.app' --args --config-dir DIR` استفاده کنید.
+فرمان CLI با `gui` رابط را در مرورگر پیش‌فرض باز می‌کند. CLI و برنامهٔ دسکتاپ از `~/.config/matrica-agent` یا مسیر تعیین‌شده با `XDG_CONFIG_HOME` استفاده می‌کنند. اگر نصب قبلی مسیر اختصاصی دارد، همان مسیر را با `--config-dir` بدهید. برای اجرای یک نمونهٔ تازه از برنامهٔ دسکتاپ با مسیر اختصاصی (بدون تداخل با نمونهٔ در حال اجرا) از `open -n -a '/path/to/Matrica Agent.app' --args --config-dir DIR` یا اجرای مستقیم `'/path/to/Matrica Agent.app/Contents/MacOS/matrica-agent' --config-dir DIR` استفاده کنید.
 
 ## Android
 

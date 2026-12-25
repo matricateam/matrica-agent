@@ -292,3 +292,57 @@ func TestGUIExitCancelsContext(t *testing.T) {
 		t.Fatal("exit action did not cancel GUI context")
 	}
 }
+
+func TestGUITokenSanitizationAndValidation(t *testing.T) {
+	const cleanToken = "rec_gui_fixture-01"
+	const dirtyToken = "\u2066\u200e rec_gui_fixture-01 \u200f\u2069"
+	now := time.Now().UTC()
+	var calls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var request struct {
+			Token string `json:"recovery_token"`
+		}
+		if r.URL.Path != "/agent/v1/recovery" || json.NewDecoder(r.Body).Decode(&request) != nil || request.Token != cleanToken {
+			t.Errorf("unexpected recovery request: path=%q token=%q", r.URL.Path, request.Token)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = fmt.Fprintf(w, `{"node_id":"node_gui","credential_id":"cred_new","credential_secret":"dc_new","issued_at":%q,"expires_at":%q}`,
+			now.Format(time.RFC3339), now.Add(time.Hour).Format(time.RFC3339))
+	}))
+	defer server.Close()
+
+	store := &credstore.Store{Dir: t.TempDir()}
+	if err := store.Save(credstore.Record{
+		NodeID: "node_gui", CredentialID: "cred_old", Secret: "dc_old",
+		IssuedAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gui := &agentGUI{ctx: context.Background(), runner: run, now: time.Now, store: store, host: "127.0.0.1:8080", path: "/test-key/"}
+
+	// Wrong token prefix is rejected locally without calling Control Plane.
+	gui.apply("recover", guiSettings{Control: server.URL}, "enr_wrong_prefix", "")
+	if calls != 0 || !strings.Contains(gui.view().Message, "rec_") {
+		t.Fatalf("expected local rejection for wrong prefix, calls=%d message=%q", calls, gui.view().Message)
+	}
+	gui.apply("enroll", guiSettings{Control: server.URL}, "rec_wrong_prefix", "")
+	if calls != 0 || !strings.Contains(gui.view().Message, "enr_") {
+		t.Fatalf("expected local rejection for enroll wrong prefix, calls=%d message=%q", calls, gui.view().Message)
+	}
+
+	// Token with invisible Unicode directional characters (U+200E, U+2066, U+2069) is sanitized and accepted.
+	gui.apply("recover", guiSettings{Control: server.URL}, dirtyToken, "")
+	if done := gui.pending(); done != nil {
+		<-done
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 recovery request, got %d (message=%q)", calls, gui.view().Message)
+	}
+	rec, err := store.Load()
+	if err != nil || rec.NodeID != "node_gui" || rec.CredentialID != "cred_new" {
+		t.Fatalf("unexpected credential after sanitized recovery: %+v err=%v", rec, err)
+	}
+}

@@ -286,6 +286,9 @@ func explainCode(e *control.APIError) string {
 	case e.Status == 401:
 		return "توکن پذیرفته نشد. توکن را بررسی کنید یا از داشبورد توکن تازه بگیرید."
 	case e.Status == 400:
+		if e.Code != "" {
+			return "درخواست پذیرفته نشد (" + e.Code + "). قالب توکن و ورودی‌ها را بررسی کنید."
+		}
 		return "درخواست پذیرفته نشد. قالب توکن را بررسی کنید."
 	case e.Status == 429 || e.Status == 503:
 		return "Control Plane فعلاً پاسخ نمی‌دهد. کمی بعد دوباره تلاش کنید."

@@ -15,13 +15,37 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/matricateam/matrica-agent/internal/credstore"
 )
+
+var (
+	enrollTokenPattern  = regexp.MustCompile(`^enr_[A-Za-z0-9_-]+$`)
+	recoverTokenPattern = regexp.MustCompile(`^rec_[A-Za-z0-9_-]+$`)
+)
+
+func sanitizeToken(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n") {
+		return "", false
+	}
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, trimmed)
+	if cleaned == "" {
+		return "", false
+	}
+	return cleaned, true
+}
 
 //go:embed gui.html
 var guiHTML string
@@ -288,11 +312,20 @@ func (g *agentGUI) apply(action string, settings guiSettings, token, node string
 		go g.execute(ctx, cancel, []string{"run", "--config-dir", g.store.Dir, "--gateway", g.settings.Gateway, "--resources", g.settings.Resources}, "")
 		return true
 	}
-	token = strings.TrimSpace(token)
-	if g.settings.Control == "" || token == "" || strings.ContainsAny(token, "\r\n") {
+	cleanToken, ok := sanitizeToken(token)
+	if g.settings.Control == "" || !ok {
 		g.message = "نشانی Control و توکن یک‌خطی را وارد کنید."
 		return true
 	}
+	if action == "enroll" && (len(cleanToken) > 128 || !enrollTokenPattern.MatchString(cleanToken)) {
+		g.message = "قالب توکن ثبت معتبر نیست. توکن ثبت باید با enr_ شروع شود و فقط شامل حروف انگلیسی، رقم، - و _ باشد."
+		return true
+	}
+	if action == "recover" && (len(cleanToken) > 128 || !recoverTokenPattern.MatchString(cleanToken)) {
+		g.message = "قالب توکن بازیابی معتبر نیست. توکن بازیابی باید با rec_ شروع شود و فقط شامل حروف انگلیسی، رقم، - و _ باشد."
+		return true
+	}
+	token = cleanToken
 	args = append(args, "--control", g.settings.Control)
 	if action == "recover" {
 		args = append(args, "--node", strings.TrimSpace(node))
