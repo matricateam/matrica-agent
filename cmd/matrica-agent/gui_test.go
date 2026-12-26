@@ -268,7 +268,7 @@ func TestGUIResetClearsStoredCredential(t *testing.T) {
 	if view := gui.view(); view.Node != "node_old" {
 		t.Fatalf("expected stored node before reset, got %q", view.Node)
 	}
-	if !gui.apply("reset", guiSettings{}, "", "") {
+	if !gui.apply("reset", guiSettings{}, "", "", nil) {
 		t.Fatal("reset action was rejected")
 	}
 	if _, err := store.Load(); err != credstore.ErrNotFound {
@@ -283,7 +283,7 @@ func TestGUIExitCancelsContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	gui := &agentGUI{ctx: ctx, runner: run, now: time.Now, store: &credstore.Store{Dir: t.TempDir()}, host: "127.0.0.1:8080", path: "/test-key/", exit: cancel}
-	if !gui.apply("exit", guiSettings{}, "", "") {
+	if !gui.apply("exit", guiSettings{}, "", "", nil) {
 		t.Fatal("exit action was rejected")
 	}
 	select {

@@ -1,0 +1,161 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/url"
+	"path/filepath"
+	"strings"
+
+	"github.com/matricateam/matrica-agent/internal/control"
+	"github.com/matricateam/matrica-agent/internal/profile"
+)
+
+func runProfile(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprint(stderr, profileUsage)
+		return 2
+	}
+	command := args[0]
+	fs := flag.NewFlagSet("matrica-agent profile "+command, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("config-dir", "", "پوشهٔ داده")
+	id := fs.String("profile", "", "شناسهٔ محلی پروفایل")
+	name := fs.String("name", "", "نام پروفایل")
+	local := fs.Bool("local-only", false, "تأیید حذف دادهٔ محلی")
+	target := fs.String("to", "", "مسیر تازه برای داده‌های قابل خواندن با نسخهٔ قبلی")
+	var options profile.Settings
+	fs.StringVar(&options.Control, "control", "", "نشانی Control Plane")
+	fs.StringVar(&options.Gateway, "gateway", "", "نشانی Gateway")
+	fs.StringVar(&options.Resources, "resources", "", "مسیر فایل Resource")
+	fs.BoolVar(&options.AutoConnect, "auto-connect", false, "ترجیح اتصال خودکار")
+	if err := fs.Parse(args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 0 {
+		return 2
+	}
+	catalog, err := profile.Open(*dir)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	switch command {
+	case "list":
+		profiles, err := catalog.List()
+		if err != nil {
+			return fail(stderr, err)
+		}
+		for _, p := range profiles {
+			fmt.Fprintf(stdout, "%s\t%s\n", p.ID, p.Name)
+		}
+	case "create":
+		options, err = profileSettings(options)
+		if err != nil {
+			return fail(stderr, err)
+		}
+		p, err := catalog.Create(*name, options)
+		if err != nil {
+			return fail(stderr, err)
+		}
+		fmt.Fprintln(stdout, p.ID)
+	case "update":
+		p, err := catalog.Resolve(*id, false)
+		if err != nil {
+			return fail(stderr, err)
+		}
+		if err := catalog.Update(p.ID, func(settings profile.Settings) (profile.Settings, error) {
+			fs.Visit(func(f *flag.Flag) {
+				switch f.Name {
+				case "control":
+					settings.Control = options.Control
+				case "gateway":
+					settings.Gateway = options.Gateway
+				case "resources":
+					settings.Resources = options.Resources
+				case "auto-connect":
+					settings.AutoConnect = options.AutoConnect
+				}
+			})
+			return profileSettings(settings)
+		}); err != nil {
+			return fail(stderr, err)
+		}
+	case "delete":
+		if *id == "" || !*local {
+			fmt.Fprintln(stderr, "حذف محلی به --profile ID و --local-only نیاز دارد. لغو دسترسی سرور از داشبورد انجام می‌شود.")
+			return 2
+		}
+		if err := catalog.Delete(*id); err != nil {
+			return fail(stderr, err)
+		}
+	case "rollback":
+		if *target == "" {
+			fmt.Fprintln(stderr, "مسیر تازه را با --to مشخص کنید. نسخهٔ قبلی اعتبار را به قالب قدیمی و در پوشهٔ محدود به کاربر می‌خواند.")
+			return 2
+		}
+		if err := catalog.ExportLegacy(*target); err != nil {
+			return fail(stderr, err)
+		}
+	default:
+		fmt.Fprint(stderr, profileUsage)
+		return 2
+	}
+	return 0
+}
+
+const profileUsage = `  matrica-agent profile list [--config-dir DIR]
+  matrica-agent profile create --name NAME [--control URL] [--gateway URL] [--resources FILE] [--auto-connect]
+  matrica-agent profile update --profile ID [--control URL] [--gateway URL] [--resources FILE] [--auto-connect=true|false]
+  matrica-agent profile delete --profile ID --local-only
+  matrica-agent profile rollback --to NEW_DIR
+`
+
+func profileSettings(s profile.Settings) (profile.Settings, error) {
+	s.Control = strings.TrimSpace(s.Control)
+	s.Gateway = strings.TrimSpace(s.Gateway)
+	s.Resources = strings.TrimSpace(s.Resources)
+	if s.Resources != "" {
+		path, err := filepath.Abs(s.Resources)
+		if err != nil {
+			return s, err
+		}
+		s.Resources = path
+	}
+	if s.Control != "" {
+		if _, err := control.New(s.Control, nil); err != nil {
+			return s, errors.New("نشانی Control Plane پذیرفته نشد")
+		}
+	}
+	if !validProfileGateway(s.Gateway) {
+		return s, errors.New("نشانی Gateway باید یک نشانی HTTPS باشد")
+	}
+	return s, nil
+}
+
+func validProfileGateway(address string) bool {
+	if address == "" {
+		return true
+	}
+	u, err := url.Parse(address)
+	return err == nil && u.Hostname() != "" && u.User == nil && u.RawQuery == "" &&
+		!u.ForceQuery && u.Fragment == "" && u.Scheme == "https"
+}
+
+// cliSetting gives an explicit flag priority over a named profile. An
+// environment default is used when the profile has no value.
+func cliSetting(fs *flag.FlagSet, flagName, envDefault, saved string) string {
+	if saved == "" {
+		return envDefault
+	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == flagName {
+			saved = envDefault
+		}
+	})
+	return saved
+}

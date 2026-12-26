@@ -23,6 +23,7 @@ import (
 	"github.com/matricateam/matrica-agent/internal/control"
 	"github.com/matricateam/matrica-agent/internal/credstore"
 	"github.com/matricateam/matrica-agent/internal/enroll"
+	"github.com/matricateam/matrica-agent/internal/profile"
 )
 
 // version is overridden at build time with -ldflags "-X main.version=...".
@@ -43,12 +44,12 @@ func agentVersion() string {
 }
 
 const usage = `استفاده:
-  matrica-agent enroll [--approval headless|manual] [--hostname NAME] [--control URL] [--config-dir DIR]
-  matrica-agent recover [--node NODE_ID] [--control URL] [--config-dir DIR]
-  matrica-agent status [--config-dir DIR]
-  matrica-agent run [--gateway URL] [--resources FILE] [--config-dir DIR]
+  matrica-agent enroll [--approval headless|manual] [--hostname NAME] [--control URL] [--config-dir DIR] [--profile ID]
+  matrica-agent recover [--node NODE_ID] [--control URL] [--config-dir DIR] [--profile ID]
+  matrica-agent status [--config-dir DIR] [--profile ID]
+  matrica-agent run [--gateway URL] [--resources FILE] [--config-dir DIR] [--profile ID]
   matrica-agent version
-  matrica-agent gui [--config-dir DIR] [--control URL] [--gateway URL] [--resources FILE]
+` + profileUsage + `  matrica-agent gui [--config-dir DIR] [--profile ID] [--control URL] [--gateway URL] [--resources FILE]
 
 بدون --approval، توکن ثبت از ورودی استاندارد خوانده می‌شود.
 --node فقط وقتی لازم است که اعتباری روی این دستگاه ذخیره نشده باشد؛
@@ -76,6 +77,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		fmt.Fprintf(stdout, "matrica-agent %s (%s) %s/%s\n", agentVersion(), revision, runtime.GOOS, runtime.GOARCH)
 		return 0
 	}
+	if cmd == "profile" {
+		return runProfile(args, stdout, stderr)
+	}
 	if cmd == "run" {
 		return runTunnel(ctx, args, stderr, now)
 	}
@@ -86,26 +90,30 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	fs.SetOutput(stderr)
 	controlURL := fs.String("control", os.Getenv("MATRICA_CONTROL_URL"), "نشانی Control Plane")
 	configDir := fs.String("config-dir", "", "پوشهٔ نگه‌داری اعتبار")
+	profileID := fs.String("profile", "", "شناسهٔ محلی پروفایل")
 	approval := fs.String("approval", "", "ثبت با تأیید پلتفرم: headless یا manual")
 	node := fs.String("node", "", "شناسهٔ Node برای بازیابی وقتی اعتباری ذخیره نشده است")
 	hostname := fs.String("hostname", "", "نام نمایشی دستگاه؛ پیش‌فرض hostname سیستم")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	store, err := credentialStore(*configDir)
-	if err != nil {
-		fmt.Fprintln(stderr, "پوشهٔ تنظیمات کاربر پیدا نشد:", err)
-		return 1
-	}
-	in := bufio.NewReader(stdin)
-
-	if cmd == "status" {
-		return status(store, stdout, stderr, now())
-	}
-	if cmd != "enroll" && cmd != "recover" {
+	if cmd != "status" && cmd != "enroll" && cmd != "recover" {
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
+	catalog, err := profile.Open(*configDir)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	p, err := catalog.Resolve(*profileID, false)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	store := p.Store
+	if cmd == "status" {
+		return status(store, stdout, stderr, now())
+	}
+	*controlURL = cliSetting(fs, "control", *controlURL, p.Control)
 	if *controlURL == "" {
 		fmt.Fprintln(stderr, "نشانی Control Plane را با --control یا MATRICA_CONTROL_URL بدهید.")
 		return 2
@@ -114,6 +122,13 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	if err != nil {
 		fmt.Fprintln(stderr, "نشانی Control Plane پذیرفته نشد:", err)
 		return 2
+	}
+	if p.ID == "" {
+		p, err = catalog.Resolve("", true)
+		if err != nil {
+			return fail(stderr, err)
+		}
+		store = p.Store
 	}
 	if *hostname == "" {
 		*hostname, _ = os.Hostname()
@@ -129,6 +144,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		},
 	}
 
+	in := bufio.NewReader(stdin)
 	var rec credstore.Record
 	switch {
 	case cmd == "recover":
@@ -165,17 +181,6 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	fmt.Fprintf(stdout, "دستگاه ثبت شد. node_id=%s، اعتبار تا %s معتبر است.\n", rec.NodeID, rec.ExpiresAt.UTC().Format(time.RFC3339))
 	return 0
-}
-
-func credentialStore(dir string) (*credstore.Store, error) {
-	if dir == "" {
-		var err error
-		dir, err = credstore.DefaultDir()
-		if err != nil {
-			return nil, err
-		}
-	}
-	return &credstore.Store{Dir: dir}, nil
 }
 
 func status(store *credstore.Store, stdout, stderr io.Writer, now time.Time) int {
@@ -235,6 +240,10 @@ func prompt(ctx context.Context, stdin io.Reader, in *bufio.Reader, stderr io.Wr
 // fail prints an operator message. It never prints token or credential
 // values: API errors carry only the status and the contract error code.
 func fail(stderr io.Writer, err error) int {
+	if errors.Is(err, profile.ErrNotFound) {
+		fmt.Fprintln(stderr, "پروفایل محلی پیدا نشد. برای دیدن شناسه‌ها matrica-agent profile list را اجرا کنید.")
+		return 1
+	}
 	fmt.Fprintln(stderr, explain(err))
 	return 1
 }

@@ -107,15 +107,15 @@ func startTray(ctx context.Context, gui *agentGUI, url string, cancel context.Ca
 					openGUI(url)
 				case <-startItem.ClickedCh:
 					view := gui.view()
-					gui.apply("start", view.guiSettings, "", "")
+					gui.apply("start", view.guiSettings, "", "", &view.ProfileID)
 					syncState()
 				case <-stopItem.ClickedCh:
 					view := gui.view()
-					gui.apply("stop", view.guiSettings, "", "")
+					gui.apply("stop", view.guiSettings, "", "", nil)
 					syncState()
 				case <-exitItem.ClickedCh:
 					view := gui.view()
-					gui.apply("exit", view.guiSettings, "", "")
+					gui.apply("exit", view.guiSettings, "", "", nil)
 					cancel()
 					return
 				}
