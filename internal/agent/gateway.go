@@ -133,6 +133,9 @@ func runWithGatewayConfig(ctx context.Context, gateway string, credential Device
 	headers := make(http.Header)
 	headers.Set("X-Matrica-Protocol-Version", "1")
 	headers.Set(capabilitiesHeader, readinessCapability+";max_assignment_frame_bytes="+strconv.Itoa(maxAssignmentFrameBytes))
+	if cfg.Local != nil {
+		headers.Set(capabilitiesHeader, headers.Get(capabilitiesHeader)+", client-sync.v2")
+	}
 	headers.Set("X-Matrica-Credential-Id", credential.ID)
 	headers.Set("Authorization", "Bearer "+credential.Secret)
 	setDeviceMetadataHeaders(headers, cfg.Device)
@@ -282,6 +285,15 @@ func (rt *Runtime) connect(ctx context.Context, endpoint string, client *http.Cl
 	}
 	defer mux.Close()
 
+	if rt.local != nil {
+		for _, line := range response.Header.Values(capabilitiesHeader) {
+			for _, capability := range strings.Split(line, ",") {
+				if strings.TrimSpace(capability) == "client-sync.v2" {
+					sessionCtx = context.WithValue(sessionCtx, syncTunnelKey{}, response.Header.Get("X-Matrica-Tunnel-Id"))
+				}
+			}
+		}
+	}
 	rt.readinessV2.Store(readinessNegotiated(response.Header))
 	defer rt.readinessV2.Store(false)
 	rt.displayURLSupported.Store(displayURLNegotiated(response.Header))

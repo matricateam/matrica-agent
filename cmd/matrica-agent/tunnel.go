@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"time"
 
@@ -95,11 +96,15 @@ func runTunnel(ctx context.Context, args []string, stderr io.Writer, now func() 
 		fmt.Fprintln(stderr, recoverMessage)
 		return 1
 	}
+	local, _ := ctx.Value(servicesKey{}).(*agent.LocalServices)
+	if local != nil {
+		local.Configure(record.NodeID, filepath.Join(p.Store.Dir, "local-services.json"), resources)
+	}
 	hostname, _ := os.Hostname()
 	err = agent.RunWithConfig(ctx, *gateway, agent.DeviceCredential{
 		ID: record.CredentialID, Secret: record.Secret, ExpiresAt: record.ExpiresAt, Session: &credential,
 	}, agent.Config{
-		Resources:    resources,
+		Local: local, Resources: resources,
 		GatewayTLS:   gatewayTLS,
 		CollectorURL: collectorURL,
 		CollectorTLS: collectorTLS,

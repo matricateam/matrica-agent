@@ -265,7 +265,7 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 			gui.Label{AssignTo: &message, Text: " ", MinSize: gui.Size{Height: 25}},
 			gui.VSpacer{},
 			gui.Composite{Layout: gui.HBox{MarginsZero: true}, Children: []gui.Widget{
-				gui.HSpacer{}, gui.PushButton{AssignTo: &exit, Text: "خروج (Exit)", OnClicked: exitWindow},
+				gui.PushButton{Text: "درخواست‌های سرویس", OnClicked: func() { showServices(window, controller) }}, gui.HSpacer{}, gui.PushButton{AssignTo: &exit, Text: "خروج (Exit)", OnClicked: exitWindow},
 			}},
 		},
 	}
@@ -381,4 +381,59 @@ func desktopFont() (string, func()) {
 		return "Segoe UI", func() {}
 	}
 	return "Estedad", func() { _, _, _ = remove.Call(handle) }
+}
+
+func showServices(owner *walk.MainWindow, g *agentGUI) {
+	requests := g.services.Requests()
+	if len(requests) == 0 {
+		walk.MsgBox(owner, "سرویس‌ها", "درخواست جدیدی موجود نیست", walk.MsgBoxIconInformation)
+		return
+	}
+	for _, entry := range requests {
+		var dialog *walk.Dialog
+		var address, path *walk.LineEdit
+		var status *walk.Label
+		health := entry.Target.HealthPath
+		if health == "" {
+			health = "/"
+		}
+		key := entry.Key
+		decide := func(approve bool) {
+			if err := g.services.Decide(key, approve); err != nil {
+				status.SetText(err.Error())
+				return
+			}
+			dialog.Accept()
+		}
+		test := func() {
+			err := g.services.Test(g.ctx, key, address.Text(), path.Text())
+			for _, current := range g.services.Requests() {
+				if current.ID != entry.ID || current.Name != entry.Name || current.Kind != entry.Kind || current.Target.URL != address.Text() || current.Target.HealthPath != path.Text() {
+					continue
+				}
+				key = current.Key
+				if err != nil {
+					status.SetText(err.Error())
+					return
+				}
+				if current.Tested && walk.MsgBox(dialog, "تأیید مقصد", "آزمون موفق بود. اتصال به این مقصد را تأیید می‌کنید؟\n⁦"+address.Text()+"⁩\n⁦"+path.Text()+"⁩", walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) == walk.DlgCmdYes {
+					decide(true)
+				}
+				return
+			}
+			status.SetText("درخواست تغییر کرد. پنجره را دوباره باز کنید.")
+		}
+		_, err := (gui.Dialog{AssignTo: &dialog, Title: "تأیید سرویس محلی", RightToLeftLayout: true, MinSize: gui.Size{Width: 440, Height: 240}, Layout: gui.VBox{}, Children: []gui.Widget{
+			gui.Label{Text: "سرویس ⁨" + entry.Name + "⁩ · ⁦" + entry.ID + "⁩"},
+			gui.Label{Text: "نشانی محلی با پورت · ⁦" + entry.Kind + "⁩"},
+			gui.LineEdit{AssignTo: &address, Text: entry.Target.URL, CueBanner: entry.Kind + "://127.0.0.1:8080"},
+			gui.Label{Text: "مسیر سلامت"}, gui.LineEdit{AssignTo: &path, Text: health},
+			gui.Label{AssignTo: &status, Text: entry.Message},
+			gui.PushButton{Text: "آزمون و بررسی مقصد", OnClicked: test},
+			gui.PushButton{Text: "رد درخواست", OnClicked: func() { decide(false) }},
+		}}).Run(owner)
+		if err != nil {
+			walk.MsgBox(owner, "خطا", "نمایش درخواست ممکن نشد", walk.MsgBoxIconError)
+		}
+	}
 }

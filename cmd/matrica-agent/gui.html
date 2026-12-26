@@ -46,6 +46,23 @@
     {{if .Message}}<p class="message" role="status">{{.Message}}</p>{{end}}
     <a class="refresh" href="{{.Path}}">به‌روزرسانی وضعیت</a>
   </section>
+  {{range .Services}}
+  <form method="post" action="{{$.Path}}" autocomplete="off">
+    <h2>درخواست سرویس <bdi>{{.Name}}</bdi></h2>
+    <p dir="ltr">{{.ID}} · {{.Kind}}</p>
+    <input type="hidden" name="request" value="{{.Key}}">
+    <p>{{.Message}}</p>
+    {{if .Tested}}
+    <p>مقصد آزموده‌شده</p><p dir="ltr">{{.Target.URL}} · {{.Target.HealthPath}}</p>
+    <button name="decision" value="approve">تأیید همین مقصد</button>
+    {{else}}
+    <label>نشانی محلی با پورت<input dir="ltr" name="address" value="{{.Target.URL}}" placeholder="{{.Kind}}://127.0.0.1:8080"></label>
+    <label>مسیر سلامت<input dir="ltr" name="health" value="{{if .Target.HealthPath}}{{.Target.HealthPath}}{{else}}/{{end}}"></label>
+    <button name="decision" value="test">آزمون مقصد</button>
+    {{end}}
+    <button name="decision" value="reject">رد درخواست</button>
+  </form>
+  {{end}}
   <form method="post" action="{{.Path}}" autocomplete="off">
     <input type="hidden" name="current_profile" value="{{.ProfileID}}">
     <section aria-labelledby="profiles">
