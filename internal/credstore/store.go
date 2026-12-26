@@ -247,6 +247,17 @@ func (s *Store) prepareLock() (string, error) {
 	return filepath.Join(s.Dir, lockName), nil
 }
 
+// Clear removes the stored credential file so the device can be enrolled anew.
+// It returns nil when no credential is stored.
+func (s *Store) Clear() error {
+	unlock, err := s.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return s.Delete()
+}
+
 func (s *Store) ensureDir() error {
 	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
 		return err

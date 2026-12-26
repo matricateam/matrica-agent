@@ -61,6 +61,7 @@ type agentGUI struct {
 	operation   string
 	message     string
 	stop        context.CancelFunc
+	exit        context.CancelFunc
 	done        chan struct{}
 }
 
@@ -78,6 +79,7 @@ func runBrowserGUI(ctx context.Context, args []string, stdout, stderr io.Writer,
 	dir := flags.String("config-dir", "", "پوشهٔ نگه‌داری اعتبار")
 	profileID := flags.String("profile", "", "شناسهٔ محلی پروفایل")
 	noBrowser := flags.Bool("no-browser", false, "فقط نشانی رابط را نمایش بده")
+	noTray := flags.Bool("no-tray", false, "آیکون System Tray را نمایش نده")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -113,7 +115,11 @@ func runBrowserGUI(ctx context.Context, args []string, stdout, stderr io.Writer,
 	defer cancel()
 	gui := &agentGUI{
 		ctx: ctx, runner: runner, now: now, store: p.Store, profileID: p.ID, profileName: p.Name, catalog: &catalog, host: listener.Addr().String(),
-		path: "/" + hex.EncodeToString(nonce[:]) + "/", settings: settings,
+		path: "/" + hex.EncodeToString(nonce[:]) + "/", settings: settings, exit: cancel,
+	}
+	if !*noTray {
+		stopTray := startTray(ctx, gui, "http://"+gui.host+gui.path, cancel)
+		defer stopTray()
 	}
 	server := &http.Server{
 		Handler: gui, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
@@ -158,7 +164,8 @@ func openGUI(url string) {
 func (g *agentGUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
-	w.Header().Set("Referrer-Policy", "no-referrer")
+	// Preserve Origin on same-origin form posts without sending the GUI URL to other origins.
+	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if r.Host != g.host {
 		http.NotFound(w, r)
@@ -376,13 +383,24 @@ func (g *agentGUI) act(r *http.Request) bool {
 
 func (g *agentGUI) apply(action string, settings guiSettings, token, node string, expected *string) bool {
 	switch action {
-	case "start", "stop", "enroll", "recover":
+	case "start", "stop", "enroll", "recover", "reset", "exit":
 	default:
 		return false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.ctx.Err() != nil {
+		return true
+	}
+	if action == "exit" {
+		g.message = "در حال توقف و خروج…"
+		if g.stop != nil {
+			g.operation = "stopping"
+			g.stop()
+		}
+		if g.exit != nil {
+			g.exit()
+		}
 		return true
 	}
 	if g.catalog != nil && expected != nil && *expected != g.profileID {
@@ -404,6 +422,20 @@ func (g *agentGUI) apply(action string, settings guiSettings, token, node string
 	settings.Resources = strings.TrimSpace(settings.Resources)
 	token = strings.TrimSpace(token)
 	g.message = ""
+	if action == "reset" {
+		var err error
+		if g.catalog != nil && g.profileID != "" {
+			err = g.catalog.ClearCredential(g.profileID)
+		} else {
+			err = g.store.Clear()
+		}
+		if err != nil {
+			g.message = explain(err)
+		} else {
+			g.message = "اعتبار محلی پاک شد. اکنون می‌توانید دستگاه را دوباره ثبت کنید."
+		}
+		return true
+	}
 	if action == "start" && settings.Gateway == "" {
 		g.message = "نشانی درگاه را وارد کنید."
 		return true

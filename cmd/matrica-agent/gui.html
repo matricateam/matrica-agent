@@ -102,8 +102,13 @@
         <button name="action" value="enroll" {{if or .Operation .Node}}disabled{{end}}>ثبت با توکن</button>
         {{if .ProfileID}}<button name="action" value="save-profile" {{if .Operation}}disabled{{end}}>ذخیرهٔ تنظیمات پروفایل</button>{{end}}
         <button name="action" value="recover" {{if .Operation}}disabled{{end}}>بازیابی</button>
+        {{if .Node}}<button name="action" value="reset" {{if .Operation}}disabled{{end}}>پاک کردن اعتبار محلی (ثبت جدید)</button>{{end}}
       </div>
+      {{if .Node}}<p class="message">این دستگاه ثبت شده است. برای اعتبار تازه از «بازیابی»، یا پس از حذف در پنل از «پاک کردن اعتبار محلی» استفاده کنید.</p>{{end}}
     </section>
+    <div class="actions">
+      <button name="action" value="exit">خروج (Exit)</button>
+    </div>
   </form>
 </main>
 </body>

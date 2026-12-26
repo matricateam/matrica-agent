@@ -21,10 +21,11 @@ import (
 	"time"
 )
 
-// Timeouts follow x-timeout-ms in contracts/v1/openapi.json.
+// Timeouts bound control plane requests while tolerating real-world DNS, TLS,
+// and WAN latency.
 const (
-	requestTimeout     = time.Second
-	streamOpenTimeout  = 2 * time.Second
+	requestTimeout     = 15 * time.Second
+	streamOpenTimeout  = 15 * time.Second
 	maxErrorBodyBytes  = 4 << 10
 	maxResultBodyBytes = 16 << 10
 )

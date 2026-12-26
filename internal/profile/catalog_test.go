@@ -179,6 +179,44 @@ func TestLegacyMigrationRetriesWithoutLosingDataAndExportsRollback(t *testing.T)
 	verifyFile(t, path, resource)
 }
 
+func TestClearCredentialPreservesMigratedProfile(t *testing.T) {
+	root := t.TempDir()
+	legacy, err := json.Marshal(fixtureCredential("node_legacy"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "credential.json"), legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := Catalog{Dir: root}
+	migrated, err := c.Resolve("", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := c.Create("Other", Settings{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherCredential := fixtureCredential("node_other")
+	if err := other.Store.Save(otherCredential); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.ClearCredential(migrated.ID); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := c.Resolve(migrated.ID, false)
+	if err != nil || reopened.ID != migrated.ID || !reopened.Migrated {
+		t.Fatalf("reset lost the migrated profile: %v", err)
+	}
+	if _, err := reopened.Store.Load(); !errors.Is(err, credstore.ErrNotFound) {
+		t.Fatalf("expected no credential after reset: %v", err)
+	}
+	if record, err := other.Store.Load(); err != nil || record != otherCredential {
+		t.Fatalf("reset changed the other profile's credential: %v", err)
+	}
+}
+
 func fixtureCredential(node string) credstore.Record {
 	now := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
 	return credstore.Record{

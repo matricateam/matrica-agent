@@ -268,6 +268,29 @@ func (c Catalog) Update(id string, change func(Settings) (Settings, error)) erro
 	return c.write(p.Store.Dir, p)
 }
 
+// ClearCredential resets the active profile's local credential without removing its settings.
+func (c Catalog) ClearCredential(id string) error {
+	if !validID(id) {
+		return ErrNotFound
+	}
+	unlock, err := c.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	p, err := c.Resolve(id, false)
+	if err != nil {
+		return err
+	}
+	// A migrated profile can still derive its ID from the credential envelope.
+	if p.Migrated {
+		if err := c.write(p.Store.Dir, p); err != nil {
+			return err
+		}
+	}
+	return p.Store.Delete()
+}
+
 func (c Catalog) Delete(id string) error {
 	if !validID(id) {
 		return ErrNotFound

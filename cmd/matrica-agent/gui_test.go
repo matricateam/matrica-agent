@@ -55,8 +55,16 @@ func TestGUIEnrollmentAndRequestIsolation(t *testing.T) {
 		return w
 	}
 	localOrigin := "http://" + gui.host
+	pageResponse := httptest.NewRecorder()
+	gui.ServeHTTP(pageResponse, httptest.NewRequest(http.MethodGet, localOrigin+gui.path, nil))
+	if got := pageResponse.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Fatalf("form page referrer policy = %q, want same-origin", got)
+	}
 	if got := post(gui.host, gui.path, "https://other.example").Code; got != http.StatusForbidden {
 		t.Fatalf("cross-origin response = %d", got)
+	}
+	if got := post(gui.host, gui.path, "null").Code; got != http.StatusForbidden {
+		t.Fatalf("null origin response = %d", got)
 	}
 	if got := post("other.example", gui.path, localOrigin).Code; got != http.StatusNotFound {
 		t.Fatalf("foreign Host response = %d", got)
@@ -245,5 +253,42 @@ func TestBrowserGUIWaitsForOperationOnExit(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("browser GUI did not exit after cleanup")
+	}
+}
+
+func TestGUIResetClearsStoredCredential(t *testing.T) {
+	store := &credstore.Store{Dir: t.TempDir()}
+	if err := store.Save(credstore.Record{
+		NodeID: "node_old", CredentialID: "cred_old", Secret: "dc_old",
+		IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gui := &agentGUI{ctx: context.Background(), runner: run, now: time.Now, store: store, host: "127.0.0.1:8080", path: "/test-key/"}
+	if view := gui.view(); view.Node != "node_old" {
+		t.Fatalf("expected stored node before reset, got %q", view.Node)
+	}
+	if !gui.apply("reset", guiSettings{}, "", "", nil) {
+		t.Fatal("reset action was rejected")
+	}
+	if _, err := store.Load(); err != credstore.ErrNotFound {
+		t.Fatalf("expected ErrNotFound after reset, got %v", err)
+	}
+	if view := gui.view(); view.Node != "" || view.Credential != "ثبت نشده" {
+		t.Fatalf("unexpected view after reset: %+v", view)
+	}
+}
+
+func TestGUIExitCancelsContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	gui := &agentGUI{ctx: ctx, runner: run, now: time.Now, store: &credstore.Store{Dir: t.TempDir()}, host: "127.0.0.1:8080", path: "/test-key/", exit: cancel}
+	if !gui.apply("exit", guiSettings{}, "", "", nil) {
+		t.Fatal("exit action was rejected")
+	}
+	select {
+	case <-ctx.Done():
+	default:
+		t.Fatal("exit action did not cancel GUI context")
 	}
 }
