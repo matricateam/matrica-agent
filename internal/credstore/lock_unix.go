@@ -5,7 +5,6 @@ package credstore
 import (
 	"errors"
 	"os"
-	"path/filepath"
 	"syscall"
 )
 
@@ -14,10 +13,11 @@ import (
 // holds it. The lock is released by the returned function or when the
 // process exits.
 func (s *Store) Lock() (func(), error) {
-	if err := s.ensureDir(); err != nil {
+	path, err := s.prepareLock()
+	if err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(s.Dir, lockName), os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -28,8 +28,12 @@ func (s *Store) Lock() (func(), error) {
 		}
 		return nil, err
 	}
-	return func() {
-		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		f.Close()
-	}, nil
+	unlock := func() { f.Close() }
+	if s.Check != nil {
+		if err := s.Check(); err != nil {
+			unlock()
+			return nil, err
+		}
+	}
+	return unlock, nil
 }
