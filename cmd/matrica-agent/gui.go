@@ -39,7 +39,8 @@ var guiTemplate = template.Must(template.New("agent").Parse(guiHTML))
 type guiSettings = profile.Settings
 
 type guiView struct {
-	Services []agent.LocalRequest
+	Services       []agent.LocalRequest
+	ActiveServices []agent.LocalRequest
 	guiSettings
 	Path, Dir, Node, Credential, Operation, Message string
 	ProfileID, ProfileName                          string
@@ -213,11 +214,13 @@ func (g *agentGUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "Invalid action", 400)
 				return
 			}
+			g.mu.Lock()
 			if err != nil {
-				g.mu.Lock()
 				g.message = err.Error()
-				g.mu.Unlock()
+			} else {
+				g.message = ""
 			}
+			g.mu.Unlock()
 		} else if !g.act(r) {
 			http.Error(w, "Invalid action", http.StatusBadRequest)
 			return
@@ -233,6 +236,7 @@ func (g *agentGUI) show(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	view := g.view()
 	view.Services = g.services.Requests()
+	view.ActiveServices = g.services.Active()
 	var err error
 	view.Profiles, err = g.profiles()
 	if err != nil && view.Message == "" {

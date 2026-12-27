@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -54,8 +56,25 @@ type LocalRequest struct {
 	Key, ID, Name, Kind, Message string
 	Target                       Resource
 	Tested                       bool
+	Pending                      bool
 	pending                      confirmation
 	active                       bool
+}
+
+func (r LocalRequest) Host() string {
+	u, err := url.Parse(r.Target.URL)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
+}
+
+func (r LocalRequest) Port() string {
+	u, err := url.Parse(r.Target.URL)
+	if err != nil {
+		return ""
+	}
+	return u.Port()
 }
 
 // LocalServices binds a profile-local destination to a single live control stream.
@@ -252,9 +271,26 @@ func (l *LocalServices) Requests() []LocalRequest {
 	var result []LocalRequest
 	for _, r := range l.items {
 		if !r.active {
-			result = append(result, *r)
+			copy := *r
+			copy.Pending = r.pending.Event != ""
+			result = append(result, copy)
 		}
 	}
+	slices.SortFunc(result, func(a, b LocalRequest) int { return strings.Compare(a.ID, b.ID) })
+	return result
+}
+func (l *LocalServices) Active() []LocalRequest {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var result []LocalRequest
+	for _, r := range l.items {
+		if r.active {
+			copy := *r
+			copy.Pending = r.pending.Event != ""
+			result = append(result, copy)
+		}
+	}
+	slices.SortFunc(result, func(a, b LocalRequest) int { return strings.Compare(a.ID, b.ID) })
 	return result
 }
 func (l *LocalServices) Decide(key string, approve bool) error {
@@ -276,7 +312,16 @@ func (l *LocalServices) Decide(key string, approve bool) error {
 	}
 	return errors.New("درخواست تغییر کرده یا آزمون موفق نیست")
 }
+func normalizeLocalTarget(address, path string) (string, string) {
+	address = strings.TrimSpace(address)
+	path = strings.TrimSpace(path)
+	if u, err := url.Parse(address); err == nil && u.Path == "/" && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" {
+		address = strings.TrimSuffix(address, "/")
+	}
+	return address, path
+}
 func (l *LocalServices) Test(ctx context.Context, key, address, path string) error {
+	address, path = normalizeLocalTarget(address, path)
 	l.mu.Lock()
 	var item *LocalRequest
 	for _, r := range l.items {

@@ -205,3 +205,64 @@ func TestLocalControlStream(t *testing.T) {
 		t.Fatal("stale request")
 	}
 }
+
+func TestLocalTargetNormalizationSortingAndActiveView(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	var local LocalServices
+	local.Configure("node_1", filepath.Join(t.TempDir(), "local.json"), nil)
+	rt, err := NewWithConfig(Config{Local: &local})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := local.begin(rt)
+	defer local.end(ch)
+
+	var snap readinessInbound
+	if err := json.Unmarshal([]byte(`{"type":"resource.snapshot","tunnel_id":"tun_1","scope":{"tenant_id":"ten_1","workspace_id":"ws_1","node_id":"node_1"},"sequence":1,"resources":{"res_b":{"revision":1,"state":"pending_local","service":{"name":"سرویس دوم","kind":"http"}},"res_a":{"revision":1,"state":"pending_local","service":{"name":"سرویس اول","kind":"http"}}}}`), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if !local.receive(ch, snap) {
+		t.Fatal("snapshot rejected")
+	}
+	reqs := local.Requests()
+	if len(reqs) != 2 || reqs[0].ID != "res_a" || reqs[1].ID != "res_b" {
+		t.Fatalf("unexpected request order: %+v", reqs)
+	}
+	if err := local.Test(context.Background(), reqs[0].Key, " "+server.URL+"/ ", " /health "); err != nil {
+		t.Fatalf("normalized test failed: %v", err)
+	}
+	reqs = local.Requests()
+	if reqs[0].Target.URL != server.URL || reqs[0].Target.HealthPath != "/health" || reqs[0].Host() != "127.0.0.1" || reqs[0].Port() == "" {
+		t.Fatalf("unexpected normalized target: %+v host=%q port=%q", reqs[0].Target, reqs[0].Host(), reqs[0].Port())
+	}
+	if err := local.Decide(reqs[0].Key, true); err != nil {
+		t.Fatal(err)
+	}
+	pending := local.Requests()
+	if !pending[0].Pending {
+		t.Fatal("expected pending flag while awaiting panel confirmation")
+	}
+	d := <-ch
+	ack := readinessInbound{
+		TunnelID: d.Tunnel, EventID: d.Event, Outcome: "accepted",
+		syncFields: syncFields{Scope: d.Scope, ResourceID: d.ID, Revision: d.Revision, State: "active"},
+	}
+	if !local.receive(ch, ack) {
+		t.Fatal("confirmation ack rejected")
+	}
+	active := local.Active()
+	if len(active) != 1 || active[0].ID != "res_a" || active[0].Host() != "127.0.0.1" || active[0].Target.HealthPath != "/health" {
+		t.Fatalf("unexpected active services: %+v", active)
+	}
+	if got := local.Requests(); len(got) != 1 || got[0].ID != "res_b" {
+		t.Fatalf("expected only res_b pending, got %+v", got)
+	}
+}
