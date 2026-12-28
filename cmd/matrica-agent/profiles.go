@@ -5,7 +5,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/matricateam/matrica-agent/internal/credstore"
 	"io"
 	"net/url"
 	"path/filepath"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/matricateam/matrica-agent/internal/control"
+	"github.com/matricateam/matrica-agent/internal/credstore"
 	"github.com/matricateam/matrica-agent/internal/profile"
 )
 

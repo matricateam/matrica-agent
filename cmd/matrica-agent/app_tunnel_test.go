@@ -19,6 +19,7 @@ import (
 	"github.com/hashicorp/yamux"
 	"github.com/matricateam/matrica-agent/internal/agent"
 	"github.com/matricateam/matrica-agent/internal/credstore"
+	"github.com/matricateam/matrica-agent/internal/profile"
 )
 
 func TestAppTunnelRequiresWatchFirst(t *testing.T) {
@@ -118,6 +119,11 @@ func (w appTestOutput) Write(p []byte) (int, error) {
 }
 
 func TestAppTunnelLocalApprovalLifecycle(t *testing.T) {
+	t.Run("default", func(t *testing.T) { checkAppApproval(t, false) })
+	t.Run("named", func(t *testing.T) { checkAppApproval(t, true) })
+}
+
+func checkAppApproval(t *testing.T, named bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	dir := t.TempDir()
@@ -127,6 +133,27 @@ func TestAppTunnelLocalApprovalLifecycle(t *testing.T) {
 	}
 	if err := (&credstore.Store{Dir: dir}).Save(record); err != nil {
 		t.Fatal(err)
+	}
+	args := []string{"run-app", "--config-dir", dir}
+	if named {
+		catalog, err := profile.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := catalog.Create("Second", profile.Settings{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		record.CredentialID = "second-credential"
+		if err := second.Store.Save(record); err != nil {
+			t.Fatal(err)
+		}
+		args = append(args, "--profile", second.ID)
+		t.Cleanup(func() {
+			if _, err := os.Stat(filepath.Join(dir, "local-services.json")); !os.IsNotExist(err) {
+				t.Error("default approval file changed")
+			}
+		})
 	}
 	probeRespond := make(chan struct{})
 	health := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -145,6 +172,11 @@ func TestAppTunnelLocalApprovalLifecycle(t *testing.T) {
 	gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/_matrica/agent/v1/tunnel" {
 			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Header.Get("X-Matrica-Credential-Id") != record.CredentialID {
+			t.Error("unexpected profile")
+			w.WriteHeader(403)
 			return
 		}
 		if !strings.Contains(r.Header.Get("X-Matrica-Capabilities"), "client-sync.v2") {
@@ -238,7 +270,7 @@ func TestAppTunnelLocalApprovalLifecycle(t *testing.T) {
 	var stderr bytes.Buffer
 	done := make(chan int, 1)
 	go func() {
-		done <- run(ctx, []string{"run-app", "--config-dir", dir, "--gateway", gateway.URL}, stdin, output, &stderr, time.Now)
+		done <- run(ctx, append(args, "--gateway", gateway.URL), stdin, output, &stderr, time.Now)
 	}()
 	decode := func(matches func(appSnapshot) bool) appSnapshot {
 		t.Helper()

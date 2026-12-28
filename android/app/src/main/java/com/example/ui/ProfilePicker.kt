@@ -23,7 +23,11 @@ fun ProfilePicker(state: MatricaUiState, vm: AgentViewModel) {
         onClick = { mode = "list" }, enabled = !state.isBusy,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
     ) {
-        Text(profile?.let { "پروفایل · " + it.name } ?: "انتخاب یا ساخت پروفایل")
+        Text(profile?.let { it.name + " · " + it.id.takeLast(6) } ?: "انتخاب یا ساخت پروفایل")
+    }
+    if (profile == null) {
+        Text("برای ثبت دستگاه، پروفایل بسازید یا یک پروفایل موجود را انتخاب کنید.",
+            modifier = Modifier.padding(16.dp))
     }
     if (mode.isEmpty() || state.isBusy) return
     var name by remember { mutableStateOf("") }
@@ -77,7 +81,10 @@ fun ProfilePicker(state: MatricaUiState, vm: AgentViewModel) {
                 "delete" -> Button({ mode = ""; vm.deleteProfile(state.selectedId) }) { Text("حذف محلی") }
                 "create" -> Button({ mode = ""; vm.createProfile(name) }, enabled = name.isNotBlank()) { Text("ساخت") }
                 "settings" -> Button({ mode = ""; vm.saveProfile(control, gateway, auto) },
-                    enabled = !auto || gateway.trim().startsWith("https://")) { Text("ذخیره") }
+                    enabled = (!auto || gateway.trim().startsWith("https://")) &&
+                        (gateway.isBlank() || com.example.model.UrlValidator.isValidSecureEndpoint(gateway) &&
+                            gateway.trim().startsWith("https://")) &&
+                        (control.isBlank() || com.example.model.UrlValidator.isValidSecureEndpoint(control))) { Text("ذخیره") }
                 else -> Unit
             }
         },

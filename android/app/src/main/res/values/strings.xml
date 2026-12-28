@@ -96,7 +96,7 @@
 
     <!-- Reset Confirmation Dialog -->
     <string name="dialog_reset_title">پاک کردن اعتبار محلی</string>
-    <string name="dialog_reset_body">با حذف فایل credential.json، این دستگاه دیگر به شناسهٔ قبلی متصل نخواهد شد و باید دوباره ثبت یا بازیابی شود. آیا مطمئن هستید؟</string>
+    <string name="dialog_reset_body">فقط اعتبار پروفایل انتخاب‌شده پاک می‌شود. پروفایل و منابع محلی باقی می‌مانند. برای اتصال دوباره باید ثبت یا بازیابی انجام دهید. ادامه می‌دهید؟</string>
     <string name="dialog_reset_confirm">حذف اعتبار محلی</string>
 
     <!-- Notification -->

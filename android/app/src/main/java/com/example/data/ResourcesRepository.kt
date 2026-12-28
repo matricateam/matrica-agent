@@ -28,9 +28,10 @@ class ResourcesRepository private constructor(context: Context) {
     private val root = File(context.applicationContext.filesDir, AgentProcessManager.CONFIG_DIR_NAME)
     private lateinit var configDir: File
 
-    suspend fun select(directory: File) {
-        require(directory == root || directory.parentFile == File(root, "profiles"))
+    suspend fun select(directory: File?) {
         _resources.value = emptyList()
+        if (directory == null) return
+        require(directory == root || directory.parentFile == File(root, "profiles"))
         configDir = directory
         loadResources()
     }

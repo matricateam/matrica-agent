@@ -2,7 +2,12 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+
 	"context"
+	"github.com/matricateam/matrica-agent/internal/credstore"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -94,5 +99,80 @@ func TestGUIAndCLIShareProfilesAcrossReopen(t *testing.T) {
 	}
 	if code := run(ctx, []string{"status", "--config-dir", dir, "--profile", secondID}, strings.NewReader(""), io.Discard, io.Discard, time.Now); code == 0 {
 		t.Fatal("deleted profile can still be selected")
+	}
+}
+
+func TestAndroidProfileBridge(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC()
+	cli := func(args ...string) string {
+		t.Helper()
+		var out, diagnostics bytes.Buffer
+		if run(context.Background(), append(args, "--config-dir", dir), strings.NewReader(""), &out, &diagnostics, func() time.Time { return now }) != 0 {
+			t.Fatal(diagnostics.String())
+		}
+		if strings.Contains(out.String(), "fixture-secret") || strings.Contains(out.String(), "fixture-credential") {
+			t.Fatal("credential data in metadata")
+		}
+		return strings.TrimSpace(out.String())
+	}
+	rows := func(args ...string) []profileView {
+		t.Helper()
+		var result struct {
+			Version  int
+			Profiles []profileView
+		}
+		if err := json.Unmarshal([]byte(cli(args...)), &result); err != nil || result.Version != 1 {
+			t.Fatal("invalid metadata", err)
+		}
+		return result.Profiles
+	}
+	if len(rows("profile", "list", "--json")) != 0 {
+		t.Fatal("empty installation")
+	}
+	original := credstore.Record{NodeID: "first", CredentialID: "fixture-credential", Secret: "fixture-secret", IssuedAt: now, ExpiresAt: now.Add(time.Hour)}
+	if err := (&credstore.Store{Dir: dir}).Save(original); err != nil {
+		t.Fatal(err)
+	}
+	shared := filepath.Join(dir, "resources.json")
+	if err := os.WriteFile(shared, []byte("[]"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	legacy := rows("profile", "list", "--json")[0]
+	if !legacy.Legacy || legacy.Dir != dir || legacy.Node != "first" || legacy.Credential != "PRESENT" {
+		t.Fatal("legacy metadata")
+	}
+	second := cli("profile", "create", "--name", "دوم", "--resources", shared)
+	cli("profile", "update", "--profile", second, "--gateway", "https://example.test", "--auto-connect=true")
+	c, err := profile.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := c.Resolve(second, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original.NodeID = "second"
+	if err = b.Store.Save(original); err != nil {
+		t.Fatal(err)
+	}
+	status := func(id string) profileView { return rows("status", "--json", "--profile", id)[0] }
+	if got := status(second); !got.Auto || got.Dir == legacy.Dir || got.Node != "second" {
+		t.Fatal("second metadata")
+	}
+	cli("profile", "reset", "--profile", legacy.ID, "--local-only")
+	if got := status(legacy.ID); got.ID != legacy.ID || got.Credential != "MISSING" || got.Node != "" {
+		t.Fatal("reset changed profile identity")
+	}
+	if status(second).Node != "second" {
+		t.Fatal("unrelated credential reset")
+	}
+	cli("profile", "delete", "--profile", legacy.ID, "--local-only")
+	remaining := rows("profile", "list", "--json")
+	if len(remaining) != 1 || remaining[0].ID != second || remaining[0].Node != "second" {
+		t.Fatal("incorrect deletion")
+	}
+	if data, err := os.ReadFile(shared); err != nil || string(data) != "[]" {
+		t.Fatal("shared resource changed")
 	}
 }

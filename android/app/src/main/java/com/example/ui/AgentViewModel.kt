@@ -169,8 +169,9 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 previous.id
             }
-            profiles.isEmpty() -> catalog.create("پیش‌فرض", control, gateway)
-            profiles.size == 1 -> profiles.single().id
+            profiles.isEmpty() && (control.isNotBlank() || gateway.isNotBlank()) ->
+                catalog.create("پیش‌فرض", control, gateway)
+            profiles.size == 1 && profiles.single().name == "پیش‌فرض" -> profiles.single().id
             else -> ""
         }
         check(id.isEmpty() || catalog.list().any { it.id == id })
@@ -186,7 +187,7 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             check(processManager.selectedId == id)
         }
-        if (profile != null) resourcesRepository.select(File(profile.status.configDirPath))
+        resourcesRepository.select(profile?.let { File(it.status.configDirPath) })
         draftState.value = FormDraftState(
             profiles = profiles, selectedId = profile?.id.orEmpty(), loadingProfiles = false,
             controlUrlInput = profile?.control.orEmpty(), gatewayUrlInput = profile?.gateway.orEmpty(),
@@ -198,6 +199,7 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
     // Reject overlapping actions instead of executing a stale form after a switch.
     private fun exclusive(block: suspend (String) -> Unit) {
         val expected = draftState.value.selectedId
+        if (expected != uiState.value.selectedId) return
         if (!processManager.profileLock.tryLock()) return
         viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
             try {
@@ -248,7 +250,7 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
         AgentForegroundService.startTunnel(appContext, gateway, id)
         withTimeoutOrNull(5000) {
             processManager.state.first { it.operation != AgentOperation.IDLE }
-        }
+        } ?: emitMessage("شروع اتصال تأیید نشد. وضعیت دستگاه را بررسی کنید.")
     }
 
     fun selectTab(tab: AppTab) {
@@ -262,9 +264,7 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshStatus() {
-        viewModelScope.launch {
-            processManager.refreshStatus()
-        }
+        viewModelScope.launch { processManager.refreshStatus() }
     }
 
     fun clearLogs() {

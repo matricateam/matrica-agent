@@ -650,7 +650,7 @@ class AgentProcessManager private constructor(context: Context) {
     }
 
     /**
-     * Safely deletes `<DIR>/credential.json` strictly when the agent is stopped.
+     * Resets only the selected profile through the Go catalog strictly when the agent is stopped.
      */
     suspend fun resetLocalCredential(): Result<String> = withContext(Dispatchers.IO) {
         if (!operationMutex.tryLock()) {
