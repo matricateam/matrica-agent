@@ -3,16 +3,16 @@ package credstore
 import (
 	"errors"
 	"os"
-	"path/filepath"
 
 	"golang.org/x/sys/windows"
 )
 
 func (s *Store) Lock() (func(), error) {
-	if err := s.ensureDir(); err != nil {
+	path, err := s.prepareLock()
+	if err != nil {
 		return nil, err
 	}
-	file, err := os.OpenFile(filepath.Join(s.Dir, lockName), os.O_RDWR|os.O_CREATE, 0o600)
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -25,5 +25,12 @@ func (s *Store) Lock() (func(), error) {
 		}
 		return nil, err
 	}
-	return func() { file.Close() }, nil
+	unlock := func() { file.Close() }
+	if s.Check != nil {
+		if err := s.Check(); err != nil {
+			unlock()
+			return nil, err
+		}
+	}
+	return unlock, nil
 }

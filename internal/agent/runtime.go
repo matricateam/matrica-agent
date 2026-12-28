@@ -62,6 +62,7 @@ func (d DeviceMetadata) isEmpty() bool {
 }
 
 type Resource struct {
+	private    bool
 	ID         string `json:"id"`
 	URL        string `json:"url"`
 	HealthPath string `json:"health_path,omitempty"`
@@ -76,6 +77,7 @@ type CloseNotice struct {
 }
 
 type Config struct {
+	Local                 *LocalServices
 	GatewayTLS            *tls.Config
 	CollectorURL          string
 	CollectorTLS          *tls.Config
@@ -122,6 +124,7 @@ type requestOutcome struct {
 }
 
 type Runtime struct {
+	local               *LocalServices
 	routes              atomic.Pointer[routeTable]
 	telemetry           atomic.Pointer[telemetrySink]
 	connected           atomic.Bool
@@ -214,7 +217,7 @@ func NewWithConfig(cfg Config) (*Runtime, error) {
 		IdleConnTimeout:       30 * time.Second,
 	}
 
-	rt := &Runtime{
+	rt := &Runtime{local: cfg.Local,
 		transport:           proxyBase,
 		proxyTransport:      &idleBodyTransport{base: proxyBase, bodyIdleTimeout: bodyIdleTimeout},
 		probeTransport:      probeBase,
@@ -360,6 +363,9 @@ func (rt *Runtime) buildRouteTable(resources []Resource, version uint64) (*route
 			},
 		}
 		displayURL, err := resolveDisplayURL(target, entry.DisplayURL)
+		if entry.private {
+			displayURL = ""
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -479,12 +485,13 @@ func (rt *Runtime) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	table := rt.routes.Load()
 	ids := r.Header.Values("X-Matrica-Resource-Id")
-	if len(ids) != 1 || table == nil || table.byID[ids[0]] == nil {
+	if len(ids) != 1 || !rt.local.allowed(ids[0], r.Header, table, rt) || table == nil || table.byID[ids[0]] == nil {
 		outcome.statusCode = http.StatusBadGateway
 		outcome.agentError = "resource_not_registered"
 		proxyError(w, "resource_not_registered")
 		return
 	}
+	r.Header.Del("X-Matrica-Resource-Revision")
 	table.byID[ids[0]].ServeHTTP(w, r.WithContext(ctx))
 }
 

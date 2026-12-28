@@ -16,7 +16,11 @@
     dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .55rem 1rem; margin: 0; }
     dd { margin: 0; overflow-wrap: anywhere; }
     label { display: block; margin-block: .8rem .35rem; }
-    input { box-sizing: border-box; width: 100%; padding: .62rem .7rem; border: 1px solid #80968e; border-radius: 7px; color: inherit; background: white; }
+    input, select { font: inherit; box-sizing: border-box; width: 100%; padding: .62rem .7rem; border: 1px solid #80968e; border-radius: 7px; color: inherit; background: white; }
+    input[dir=ltr] { text-align: left; unicode-bidi: isolate; }
+    input[type=checkbox] { width: auto; }
+    details { margin-top: 1rem; }
+    summary { cursor: pointer; }
     button, a.refresh { font: inherit; padding: .55rem .85rem; border: 1px solid #426960; border-radius: 7px; color: #173c34; background: #fff; }
     a.refresh { display: inline-block; margin-block-start: 1rem; text-decoration: none; }
     button.primary { color: #fff; background: #205849; border-color: #205849; }
@@ -26,6 +30,7 @@
     .actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1rem; }
     .message { margin: 1rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
     code { direction: ltr; unicode-bidi: isolate; overflow-wrap: anywhere; }
+    .service-card + .service-card { margin-top: .9rem; padding-top: .9rem; border-top: 1px solid #e2eae7; }
   </style>
 </head>
 <body>
@@ -34,6 +39,7 @@
   <section aria-labelledby="status">
     <h2 id="status">وضعیت دستگاه</h2>
     <dl>
+      {{if .ProfileName}}<dt>پروفایل باز</dt><dd><bdi>{{.ProfileName}}</bdi></dd>{{end}}
       <dt>اعتبار محلی</dt><dd>{{.Credential}}</dd>
       {{if .Node}}<dt>شناسهٔ دستگاه</dt><dd><code>{{.Node}}</code></dd>{{end}}
       <dt>Agent</dt><dd>{{if eq .Operation "running"}}در حال اجرا{{else if eq .Operation "stopping"}}در حال توقف{{else if eq .Operation "enrolling"}}در حال ثبت یا بازیابی{{else}}متوقف{{end}}</dd>
@@ -42,13 +48,87 @@
     {{if .Message}}<p class="message" role="status">{{.Message}}</p>{{end}}
     <a class="refresh" href="{{.Path}}">به‌روزرسانی وضعیت</a>
   </section>
+  {{range .Services}}
+  <section aria-labelledby="service-{{.ID}}">
+    <form method="post" action="{{$.Path}}" autocomplete="off">
+      <h2 id="service-{{.ID}}">درخواست سرویس <bdi>{{.Name}}</bdi></h2>
+      <dl>
+        <dt>نام سرویس</dt><dd><bdi>{{.Name}}</bdi></dd>
+        <dt>شناسهٔ سرویس</dt><dd><code>{{.ID}}</code></dd>
+        <dt>پروتکل</dt><dd><code>{{.Kind}}</code></dd>
+        {{if .Host}}<dt>میزبان</dt><dd><code>{{.Host}}</code></dd>{{end}}
+        {{if .Port}}<dt>پورت</dt><dd><code>{{.Port}}</code></dd>{{end}}
+        {{if .Target.HealthPath}}<dt>مسیر سلامت</dt><dd><code>{{.Target.HealthPath}}</code></dd>{{end}}
+        {{if .Tested}}<dt>نشانی آزموده‌شده</dt><dd><code>{{.Target.URL}}{{.Target.HealthPath}}</code></dd>{{end}}
+      </dl>
+      <input type="hidden" name="request" value="{{.Key}}">
+      {{if .Message}}<p class="message" role="status">{{.Message}}</p>{{end}}
+      <label for="addr-{{.ID}}">نشانی محلی با پورت (شامل پروتکل، میزبان و پورت)</label>
+      <input id="addr-{{.ID}}" dir="ltr" name="address" value="{{.Target.URL}}" placeholder="{{.Kind}}://127.0.0.1:8080" {{if .Pending}}disabled{{end}}>
+      <label for="health-{{.ID}}">مسیر سلامت</label>
+      <input id="health-{{.ID}}" dir="ltr" name="health" value="{{if .Target.HealthPath}}{{.Target.HealthPath}}{{else}}/{{end}}" placeholder="/health" {{if .Pending}}disabled{{end}}>
+      <div class="actions">
+        {{if .Tested}}<button class="primary" name="decision" value="approve" {{if .Pending}}disabled{{end}}>تأیید همین مقصد</button>{{end}}
+        <button {{if not .Tested}}class="primary" {{end}}name="decision" value="test" {{if .Pending}}disabled{{end}}>آزمون مقصد</button>
+        <button name="decision" value="reject" {{if .Pending}}disabled{{end}}>رد درخواست</button>
+      </div>
+    </form>
+  </section>
+  {{end}}
+  {{if .ActiveServices}}
+  <section aria-labelledby="active-services">
+    <h2 id="active-services">سرویس‌های تأییدشدهٔ این نشست</h2>
+    {{range .ActiveServices}}
+    <div class="service-card">
+      <dl>
+        <dt>نام سرویس</dt><dd><bdi>{{.Name}}</bdi></dd>
+        <dt>شناسهٔ سرویس</dt><dd><code>{{.ID}}</code></dd>
+        <dt>پروتکل</dt><dd><code>{{.Kind}}</code></dd>
+        {{if .Host}}<dt>میزبان</dt><dd><code>{{.Host}}</code></dd>{{end}}
+        {{if .Port}}<dt>پورت</dt><dd><code>{{.Port}}</code></dd>{{end}}
+        {{if .Target.HealthPath}}<dt>مسیر سلامت</dt><dd><code>{{.Target.HealthPath}}</code></dd>{{end}}
+        <dt>وضعیت محلی</dt><dd>تأییدشده و فعال</dd>
+      </dl>
+    </div>
+    {{end}}
+  </section>
+  {{end}}
   <form method="post" action="{{.Path}}" autocomplete="off">
+    <input type="hidden" name="current_profile" value="{{.ProfileID}}">
+    <section aria-labelledby="profiles">
+      <h2 id="profiles">پروفایل‌های محلی</h2>
+      {{if .Profiles}}
+      <label for="profile">انتخاب پروفایل</label>
+      <select id="profile" name="profile" dir="auto">
+        {{range .Profiles}}<option value="{{.ID}}" {{if eq .ID $.ProfileID}}selected{{end}}>{{.Name}}</option>{{end}}
+      </select>
+      <div class="actions">
+        <button name="action" value="select-profile" {{if .Operation}}disabled{{end}}>بازکردن پروفایل</button>
+      </div>
+      {{end}}
+      <label for="profile-name">نام پروفایل تازه</label>
+      <input id="profile-name" name="name" dir="auto" maxlength="100">
+      <div class="actions">
+        <button name="action" value="create-profile" {{if .Operation}}disabled{{end}}>ساخت پروفایل</button>
+      </div>
+      {{if .ProfileID}}
+      <details>
+        <summary>حذف محلی پروفایل باز</summary>
+        <p>اعتبار و تنظیمات محلی «<bdi>{{.ProfileName}}</bdi>» حذف می‌شوند. برای لغو دسترسی سرور از داشبورد استفاده کنید.</p>
+        <label><input type="checkbox" name="local_only" value="yes"> حذف پروفایل محلی را تأیید می‌کنم</label>
+        <button name="action" value="delete-profile" {{if .Operation}}disabled{{end}}>حذف محلی</button>
+      </details>
+      {{end}}
+    </section>
     <section aria-labelledby="tunnel">
       <h2 id="tunnel">اجرای Agent</h2>
       <label for="gateway">نشانی Gateway</label>
       <input id="gateway" name="gateway" dir="ltr" value="{{.Gateway}}" placeholder="https://agent.example.test">
       <label for="resources">مسیر فایل Resource (اختیاری)</label>
       <input id="resources" name="resources" dir="ltr" value="{{.Resources}}">
+      {{if .ProfileID}}
+      <label><input type="checkbox" name="auto_connect" value="yes" {{if .AutoConnect}}checked{{end}}> ترجیح اتصال خودکار</label>
+      {{end}}
       <div class="actions">
         <button class="primary" name="action" value="start" {{if .Operation}}disabled{{end}}>شروع</button>
         <button name="action" value="stop" {{if ne .Operation "running"}}disabled{{end}}>توقف</button>
@@ -64,8 +144,10 @@
       <label for="node">شناسهٔ دستگاه برای بازیابی (در صورت نبود اعتبار قبلی)</label>
       <input id="node" name="node" dir="ltr">
       {{end}}
+      {{if .Node}}<p>این دستگاه ثبت شده است. برای دریافت اعتبار تازه از «بازیابی» استفاده کنید.</p>{{end}}
       <div class="actions">
         <button name="action" value="enroll" {{if or .Operation .Node}}disabled{{end}}>ثبت با توکن</button>
+        {{if .ProfileID}}<button name="action" value="save-profile" {{if .Operation}}disabled{{end}}>ذخیرهٔ تنظیمات پروفایل</button>{{end}}
         <button name="action" value="recover" {{if .Operation}}disabled{{end}}>بازیابی</button>
         {{if .Node}}<button name="action" value="reset" {{if .Operation}}disabled{{end}}>پاک کردن اعتبار محلی (ثبت جدید)</button>{{end}}
       </div>

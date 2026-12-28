@@ -81,6 +81,7 @@ type readinessReport struct {
 }
 
 type readinessInbound struct {
+	syncFields
 	Type        string `json:"type"`
 	Kind        string `json:"kind"`
 	TunnelID    string `json:"tunnel_id"`
@@ -173,7 +174,17 @@ func (p *probes) reportV2(ctx context.Context, conn net.Conn, releaseSlot func()
 		lastStatus  = map[string]string{}
 	)
 	defer p.setAssignments(false, nil)
-	write := func(r readinessReport) bool {
+	tunnelID, _ := ctx.Value(syncTunnelKey{}).(string)
+	var local *LocalServices
+	var decisions <-chan confirmation
+	if p.runtime != nil && tunnelID != "" {
+		local = p.runtime.local
+	}
+	if local != nil {
+		decisions = local.begin(p.runtime)
+		defer local.end(decisions)
+	}
+	write := func(r any) bool {
 		line, err := json.Marshal(r)
 		if err != nil || len(line)+1 > maxControlLine {
 			return false
@@ -267,7 +278,14 @@ func (p *probes) reportV2(ctx context.Context, conn net.Conn, releaseSlot func()
 			return
 		case <-changed:
 		case <-timer.C:
+		case d := <-decisions:
+			if !write(d) {
+				return
+			}
 		case msg := <-inbound:
+			if local != nil && ((msg.Type == "resource.snapshot" && msg.TunnelID != tunnelID) || !local.receive(decisions, msg)) {
+				return
+			}
 			switch msg.Kind {
 			case kindReadinessAssignments:
 				if msg.Assignments == nil {

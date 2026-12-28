@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"time"
 
 	"github.com/matricateam/matrica-agent/internal/agent"
 	"github.com/matricateam/matrica-agent/internal/credstore"
+	"github.com/matricateam/matrica-agent/internal/profile"
 )
 
 func runTunnel(ctx context.Context, args []string, stderr io.Writer, now func() time.Time) int {
@@ -23,6 +25,7 @@ func runTunnel(ctx context.Context, args []string, stderr io.Writer, now func() 
 	gateway := fs.String("gateway", os.Getenv("MATRICA_GATEWAY_URL"), "نشانی HTTPS درگاه")
 	resourceFile := fs.String("resources", "", "مسیر فایل JSON سرویس‌های محلی")
 	configDir := fs.String("config-dir", "", "پوشهٔ نگه‌داری اعتبار")
+	profileID := fs.String("profile", "", "شناسهٔ محلی پروفایل")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -33,6 +36,15 @@ func runTunnel(ctx context.Context, args []string, stderr io.Writer, now func() 
 		fs.Usage()
 		return 2
 	}
+	catalog, err := profile.Open(*configDir)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	p, err := catalog.Resolve(*profileID, false)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	*gateway = cliSetting(fs, "gateway", *gateway, p.Gateway)
 	if *gateway == "" {
 		fmt.Fprintln(stderr, "نشانی درگاه را با --gateway یا MATRICA_GATEWAY_URL بدهید.")
 		return 2
@@ -56,17 +68,20 @@ func runTunnel(ctx context.Context, args []string, stderr io.Writer, now func() 
 			return 2
 		}
 	}
+	hasOverride := false
+	fs.Visit(func(f *flag.Flag) { hasOverride = hasOverride || f.Name == "resources" })
+	if !hasOverride {
+		*resourceFile, err = p.ResourcePath()
+		if err != nil {
+			return fail(stderr, err)
+		}
+	}
 	resources, err := loadResources(*resourceFile)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
-	store, err := credentialStore(*configDir)
-	if err != nil {
-		fmt.Fprintln(stderr, "پوشهٔ تنظیمات کاربر پیدا نشد.")
-		return 1
-	}
-	record, err := store.Load()
+	record, err := p.Store.Load()
 	if errors.Is(err, credstore.ErrNotFound) {
 		fmt.Fprintln(stderr, "این دستگاه هنوز ثبت نشده است. matrica-agent enroll را اجرا کنید.")
 		return 1
@@ -81,11 +96,15 @@ func runTunnel(ctx context.Context, args []string, stderr io.Writer, now func() 
 		fmt.Fprintln(stderr, recoverMessage)
 		return 1
 	}
+	local, _ := ctx.Value(servicesKey{}).(*agent.LocalServices)
+	if local != nil {
+		local.Configure(record.NodeID, filepath.Join(p.Store.Dir, "local-services.json"), resources)
+	}
 	hostname, _ := os.Hostname()
 	err = agent.RunWithConfig(ctx, *gateway, agent.DeviceCredential{
 		ID: record.CredentialID, Secret: record.Secret, ExpiresAt: record.ExpiresAt, Session: &credential,
 	}, agent.Config{
-		Resources:    resources,
+		Local: local, Resources: resources,
 		GatewayTLS:   gatewayTLS,
 		CollectorURL: collectorURL,
 		CollectorTLS: collectorTLS,
