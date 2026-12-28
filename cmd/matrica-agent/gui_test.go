@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/hashicorp/yamux"
 	"github.com/matricateam/matrica-agent/internal/credstore"
 )
 
@@ -290,5 +291,193 @@ func TestGUIExitCancelsContext(t *testing.T) {
 	case <-ctx.Done():
 	default:
 		t.Fatal("exit action did not cancel GUI context")
+	}
+}
+
+func TestGUILocalServicePersianDisplayRetryApproveAndReject(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var targetHealthy sync.Mutex
+	healthy := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHealthy.Lock()
+		ok := healthy
+		targetHealthy.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	expires := time.Now().Add(time.Hour)
+	store := &credstore.Store{Dir: t.TempDir()}
+	if err := store.Save(credstore.Record{
+		NodeID: "node_gui_sync", CredentialID: "cred_gui_sync", Secret: "dc_gui_sync_fixture",
+		IssuedAt: time.Now(), ExpiresAt: expires,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	confirmations := make(chan map[string]any, 4)
+	gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/_matrica/agent/v1/tunnel" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("X-Matrica-Session-Expires-At", expires.UTC().Format(time.RFC3339))
+		w.Header().Set("X-Matrica-Tunnel-Id", "tun_gui_1")
+		w.Header().Set("X-Matrica-Capabilities", "resource.readiness.v1;max_assignment_frame_bytes=65536, client-sync.v2")
+		socket, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"matrica-tunnel.v1"}})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer socket.CloseNow()
+		mux, err := yamux.Client(websocket.NetConn(ctx, socket, websocket.MessageBinary), yamux.DefaultConfig())
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer mux.Close()
+		stream, err := mux.Open()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer stream.Close()
+		if _, err := stream.Write([]byte{'M', 'T', 1, 2}); err != nil {
+			t.Error(err)
+			return
+		}
+		snap := `{"type":"resource.snapshot","tunnel_id":"tun_gui_1","scope":{"tenant_id":"ten_gui","workspace_id":"ws_gui","node_id":"node_gui_sync"},"sequence":1,"resources":{"res_approve":{"revision":1,"state":"pending_local","service":{"name":"سرویس سفارش‌ها","kind":"http"}},"res_reject":{"revision":1,"state":"pending_local","service":{"name":"سرویس گزارش","kind":"http"}}}}`
+		if _, err := stream.Write([]byte(snap + "\n")); err != nil {
+			t.Error(err)
+			return
+		}
+		scanner := bufio.NewScanner(stream)
+		for scanner.Scan() {
+			var msg map[string]any
+			if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
+				continue
+			}
+			if msg["type"] != "resource.confirm" {
+				continue
+			}
+			confirmations <- msg
+			state := "rejected"
+			if approved, _ := msg["approved"].(bool); approved {
+				state = "active"
+			}
+			ack, _ := json.Marshal(map[string]any{
+				"outcome":     "accepted",
+				"scope":       msg["scope"],
+				"event_id":    msg["event_id"],
+				"tunnel_id":   msg["tunnel_id"],
+				"resource_id": msg["resource_id"],
+				"revision":    msg["revision"],
+				"state":       state,
+			})
+			_, _ = stream.Write(append(ack, '\n'))
+		}
+	}))
+	defer gateway.Close()
+
+	cert := filepath.Join(store.Dir, "gateway.pem")
+	if err := os.WriteFile(cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: gateway.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MATRICA_GATEWAY_CA_FILE", cert)
+	t.Setenv("MATRICA_OTLP_URL", "")
+
+	gui := &agentGUI{ctx: ctx, runner: run, now: time.Now, store: store, host: "127.0.0.1:8080", path: "/test-key/"}
+	origin := "http://" + gui.host
+	postForm := func(values url.Values) {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, origin+gui.path, strings.NewReader(values.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.Header.Set("Origin", origin)
+		w := httptest.NewRecorder()
+		gui.ServeHTTP(w, r)
+		if w.Code != http.StatusSeeOther {
+			t.Fatalf("POST response = %d, body=%s", w.Code, w.Body.String())
+		}
+	}
+	getPage := func() string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		gui.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+gui.path, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET response = %d", w.Code)
+		}
+		return w.Body.String()
+	}
+
+	postForm(url.Values{"action": {"start"}, "gateway": {gateway.URL}})
+	defer postForm(url.Values{"action": {"stop"}})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for len(gui.services.Requests()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	reqs := gui.services.Requests()
+	if len(reqs) != 2 || reqs[0].ID != "res_approve" || reqs[1].ID != "res_reject" {
+		t.Fatalf("unexpected pending requests: %+v", reqs)
+	}
+
+	page := getPage()
+	for _, want := range []string{"<bdi>سرویس سفارش‌ها</bdi>", "<code>res_approve</code>", "<code>http</code>", "<bdi>سرویس گزارش</bdi>"} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("page missing %q", want)
+		}
+	}
+
+	// Failed test shows error reason.
+	postForm(url.Values{"request": {reqs[0].Key}, "decision": {"test"}, "address": {target.URL}, "health": {"/health"}})
+	page = getPage()
+	if !strings.Contains(page, "پاسخ سلامت HTTP 503") {
+		t.Fatalf("expected health error message in page")
+	}
+
+	// Fix service and retry: stale error clears and host/port/health path display cleanly.
+	targetHealthy.Lock()
+	healthy = true
+	targetHealthy.Unlock()
+	reqs = gui.services.Requests()
+	postForm(url.Values{"request": {reqs[0].Key}, "decision": {"test"}, "address": {target.URL}, "health": {"/health"}})
+	page = getPage()
+	if strings.Contains(page, "پاسخ سلامت HTTP 503") {
+		t.Fatalf("stale error message remained after successful retry")
+	}
+	for _, want := range []string{"آزمون موفق بود", "<code>127.0.0.1</code>", "<code>/health</code>", "تأیید همین مقصد"} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("page missing %q after successful test", want)
+		}
+	}
+
+	// Approve res_approve and reject res_reject.
+	reqs = gui.services.Requests()
+	postForm(url.Values{"request": {reqs[0].Key}, "decision": {"approve"}})
+	postForm(url.Values{"request": {reqs[1].Key}, "decision": {"reject"}})
+	for range 2 {
+		select {
+		case <-confirmations:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for confirmations")
+		}
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for (len(gui.services.Active()) != 1 || len(gui.services.Requests()) != 0) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	page = getPage()
+	if !strings.Contains(page, "سرویس‌های تأییدشدهٔ این نشست") || !strings.Contains(page, "تأییدشده و فعال") {
+		t.Fatalf("page did not show active approved service")
+	}
+	if strings.Contains(page, "res_reject") {
+		t.Fatalf("rejected service should not remain on page")
 	}
 }

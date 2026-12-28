@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -265,7 +266,7 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 			gui.Label{AssignTo: &message, Text: " ", MinSize: gui.Size{Height: 25}},
 			gui.VSpacer{},
 			gui.Composite{Layout: gui.HBox{MarginsZero: true}, Children: []gui.Widget{
-				gui.HSpacer{}, gui.PushButton{AssignTo: &exit, Text: "خروج (Exit)", OnClicked: exitWindow},
+				gui.PushButton{Text: "درخواست‌های سرویس", OnClicked: func() { showServices(window, controller) }}, gui.HSpacer{}, gui.PushButton{AssignTo: &exit, Text: "خروج (Exit)", OnClicked: exitWindow},
 			}},
 		},
 	}
@@ -381,4 +382,89 @@ func desktopFont() (string, func()) {
 		return "Segoe UI", func() {}
 	}
 	return "Estedad", func() { _, _, _ = remove.Call(handle) }
+}
+
+func showServices(owner *walk.MainWindow, g *agentGUI) {
+	requests := g.services.Requests()
+	if len(requests) == 0 {
+		active := g.services.Active()
+		if len(active) == 0 {
+			walk.MsgBox(owner, "سرویس‌ها", "درخواست جدیدی موجود نیست", walk.MsgBoxIconInformation)
+			return
+		}
+		var lines []string
+		lines = append(lines, "درخواست تازه‌ای در انتظار نیست. سرویس‌های تأییدشدهٔ این نشست:")
+		for _, item := range active {
+			lines = append(lines, "نام: ⁨"+item.Name+"⁩ · شناسه: ⁦"+item.ID+"⁩ · مقصد: ⁦"+item.Target.URL+item.Target.HealthPath+"⁩")
+		}
+		walk.MsgBox(owner, "سرویس‌ها", strings.Join(lines, "\n"), walk.MsgBoxIconInformation)
+		return
+	}
+	for _, entry := range requests {
+		var dialog *walk.Dialog
+		var address, path *walk.LineEdit
+		var status *walk.Label
+		health := entry.Target.HealthPath
+		if health == "" {
+			health = "/"
+		}
+		key := entry.Key
+		decide := func(approve bool) {
+			if err := g.services.Decide(key, approve); err != nil {
+				status.SetText(err.Error())
+				return
+			}
+			dialog.Accept()
+		}
+		test := func() {
+			err := g.services.Test(g.ctx, key, address.Text(), path.Text())
+			for _, current := range g.services.Requests() {
+				if current.ID != entry.ID || current.Name != entry.Name || current.Kind != entry.Kind {
+					continue
+				}
+				key = current.Key
+				_ = address.SetText(current.Target.URL)
+				if current.Target.HealthPath != "" {
+					_ = path.SetText(current.Target.HealthPath)
+				}
+				if err != nil {
+					status.SetText(err.Error())
+					return
+				}
+				if current.Tested {
+					summary := strings.Join([]string{
+						"آزمون موفق بود. اتصال به این مقصد را تأیید می‌کنید؟",
+						"نام سرویس: ⁨" + current.Name + "⁩",
+						"پروتکل: ⁦" + current.Kind + "⁩",
+						"میزبان: ⁦" + current.Host() + "⁩",
+						"پورت: ⁦" + current.Port() + "⁩",
+						"مسیر سلامت: ⁦" + current.Target.HealthPath + "⁩",
+						"نشانی: ⁦" + current.Target.URL + "⁩",
+					}, "\n")
+					if walk.MsgBox(dialog, "تأیید مقصد", summary, walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) == walk.DlgCmdYes {
+						decide(true)
+					}
+				}
+				return
+			}
+			status.SetText("درخواست تغییر کرد. پنجره را دوباره باز کنید.")
+		}
+		_, err := (gui.Dialog{AssignTo: &dialog, Title: "تأیید سرویس محلی", RightToLeftLayout: true, MinSize: gui.Size{Width: 480, Height: 290}, Layout: gui.VBox{}, Children: []gui.Widget{
+			gui.Composite{Layout: gui.Grid{Columns: 2}, Children: []gui.Widget{
+				gui.Label{Text: "نام سرویس"}, gui.Label{Text: "⁨" + entry.Name + "⁩"},
+				gui.Label{Text: "شناسهٔ سرویس"}, gui.Label{Text: "⁦" + entry.ID + "⁩"},
+				gui.Label{Text: "پروتکل"}, gui.Label{Text: "⁦" + entry.Kind + "⁩"},
+				gui.Label{Text: "نشانی محلی با پورت"}, gui.LineEdit{AssignTo: &address, Text: entry.Target.URL, CueBanner: entry.Kind + "://127.0.0.1:8080"},
+				gui.Label{Text: "مسیر سلامت"}, gui.LineEdit{AssignTo: &path, Text: health, CueBanner: "/health"},
+			}},
+			gui.Label{AssignTo: &status, Text: entry.Message},
+			gui.Composite{Layout: gui.HBox{MarginsZero: true}, Children: []gui.Widget{
+				gui.PushButton{Text: "آزمون و بررسی مقصد", OnClicked: test},
+				gui.PushButton{Text: "رد درخواست", OnClicked: func() { decide(false) }},
+			}},
+		}}).Run(owner)
+		if err != nil {
+			walk.MsgBox(owner, "خطا", "نمایش درخواست ممکن نشد", walk.MsgBoxIconError)
+		}
+	}
 }

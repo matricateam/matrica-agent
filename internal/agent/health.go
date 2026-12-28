@@ -52,6 +52,7 @@ type controlMessage struct {
 }
 
 type probes struct {
+	runtime          *Runtime
 	mu               sync.Mutex
 	latest           healthReport
 	configVersion    uint64
@@ -111,7 +112,7 @@ func (rt *Runtime) effectiveProbeInterval(v2 bool) time.Duration {
 }
 
 func (rt *Runtime) startProbes(ctx context.Context) *probes {
-	p := &probes{
+	p := &probes{runtime: rt,
 		changed:             make(chan struct{}),
 		done:                make(chan struct{}),
 		snapshotInterval:    rt.snapshotInterval,

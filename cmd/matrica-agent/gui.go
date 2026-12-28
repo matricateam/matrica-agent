@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/matricateam/matrica-agent/internal/agent"
 	"github.com/matricateam/matrica-agent/internal/credstore"
 	"github.com/matricateam/matrica-agent/internal/profile"
 )
@@ -38,6 +39,8 @@ var guiTemplate = template.Must(template.New("agent").Parse(guiHTML))
 type guiSettings = profile.Settings
 
 type guiView struct {
+	Services       []agent.LocalRequest
+	ActiveServices []agent.LocalRequest
 	guiSettings
 	Path, Dir, Node, Credential, Operation, Message string
 	ProfileID, ProfileName                          string
@@ -46,7 +49,9 @@ type guiView struct {
 
 type guiRunner func(context.Context, []string, io.Reader, io.Writer, io.Writer, func() time.Time) int
 
+type servicesKey struct{}
 type agentGUI struct {
+	services    agent.LocalServices
 	ctx         context.Context
 	runner      guiRunner
 	now         func() time.Time
@@ -198,7 +203,25 @@ func (g *agentGUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Invalid form", http.StatusBadRequest)
 			return
 		}
-		if !g.act(r) {
+		if key := r.PostForm.Get("request"); key != "" {
+			var err error
+			switch r.PostForm.Get("decision") {
+			case "test":
+				err = g.services.Test(r.Context(), key, r.PostForm.Get("address"), r.PostForm.Get("health"))
+			case "approve", "reject":
+				err = g.services.Decide(key, r.PostForm.Get("decision") == "approve")
+			default:
+				http.Error(w, "Invalid action", 400)
+				return
+			}
+			g.mu.Lock()
+			if err != nil {
+				g.message = err.Error()
+			} else {
+				g.message = ""
+			}
+			g.mu.Unlock()
+		} else if !g.act(r) {
 			http.Error(w, "Invalid action", http.StatusBadRequest)
 			return
 		}
@@ -212,6 +235,8 @@ func (g *agentGUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (g *agentGUI) show(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	view := g.view()
+	view.Services = g.services.Requests()
+	view.ActiveServices = g.services.Active()
 	var err error
 	view.Profiles, err = g.profiles()
 	if err != nil && view.Message == "" {
@@ -474,7 +499,7 @@ func (g *agentGUI) apply(action string, settings guiSettings, token, node string
 
 func (g *agentGUI) execute(ctx context.Context, cancel context.CancelFunc, args []string, token string) {
 	var stdout, stderr bytes.Buffer
-	code := g.runner(ctx, args, strings.NewReader(token+"\n"), &stdout, &stderr, g.now)
+	code := g.runner(context.WithValue(ctx, servicesKey{}, &g.services), args, strings.NewReader(token+"\n"), &stdout, &stderr, g.now)
 	cancel()
 	g.mu.Lock()
 	defer g.mu.Unlock()
