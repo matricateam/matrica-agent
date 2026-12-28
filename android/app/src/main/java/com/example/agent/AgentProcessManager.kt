@@ -39,7 +39,7 @@ import java.util.concurrent.atomic.AtomicLong
  * - State is strictly stored inside `File(context.filesDir, "matrica-agent")` (`0700`).
  * - Enrollment/recovery tokens are NEVER passed as CLI arguments or environment variables;
  *   they are written to `stdin` and `stdin` is closed immediately.
- * - All stdout/stderr lines pass through [LogSanitizer] before entering the bounded log buffer.
+ * - Panel frames bypass logging. Diagnostic lines pass through [LogSanitizer] before logging.
  */
 class AgentProcessManager private constructor(context: Context) {
 
@@ -74,6 +74,9 @@ class AgentProcessManager private constructor(context: Context) {
 
     @Volatile
     private var activeEnrollProcess: Process? = null
+
+    @Volatile
+    private var panelChannel: PanelChannel? = null
 
     private var tunnelMonitorJob: Job? = null
 
@@ -531,8 +534,45 @@ class AgentProcessManager private constructor(context: Context) {
         }
     }
 
+    fun testPanelService(key: String, url: String, healthPath: String) {
+        submitPanelCommand(key) { it.test(key, url, healthPath) }
+    }
+
+    fun decidePanelService(key: String, approve: Boolean) {
+        submitPanelCommand(key, requireTest = approve) { it.decide(key, approve) }
+    }
+
+    private fun submitPanelCommand(
+        key: String,
+        requireTest: Boolean = false,
+        send: (PanelChannel) -> Boolean
+    ) {
+        val channel = panelChannel ?: return
+        // Reserve the action before enqueueing so a second tap cannot reuse this key.
+        while (true) {
+            val current = _state.value
+            if (panelChannel !== channel || current.operation != AgentOperation.RUNNING) return
+            val service = current.panelServices.firstOrNull { it.key == key } ?: return
+            if (service.pending || service.active || (requireTest && !service.tested)) return
+            val busy = current.copy(
+                panelServices = current.panelServices.map { if (it.key == key) it.copy(pending = true, message = "") else it },
+                panelError = ""
+            )
+            if (_state.compareAndSet(current, busy)) break
+        }
+        if (!send(channel)) {
+            _state.update { state ->
+                if (panelChannel !== channel) state
+                else state.copy(
+                    panelServices = state.panelServices.map { if (it.key == key) it.copy(pending = false) else it },
+                    panelError = "درخواست ارسال نشد. ورودی را بررسی کنید و دوباره تلاش کنید."
+                )
+            }
+        }
+    }
+
     /**
-     * Starts `run --config-dir <DIR> --gateway <HTTPS_URL> [--resources <DIR>/resources.json]`.
+     * Starts `run-app --config-dir <DIR> --gateway <HTTPS_URL> [--resources <DIR>/resources.json]`.
      * Intended to be invoked by [com.example.service.AgentForegroundService].
      */
     fun startTunnel(
@@ -559,7 +599,7 @@ class AgentProcessManager private constructor(context: Context) {
 
         ensurePrivateDir(configDir)
         val args = mutableListOf(
-            "run",
+            "run-app",
             "--config-dir", configDir.absolutePath,
             "--gateway", cleanGateway
         )
@@ -570,13 +610,16 @@ class AgentProcessManager private constructor(context: Context) {
 
         return try {
             val process = startProcess(args)
-            runCatching { process.outputStream.close() }
+            val channel = PanelChannel()
             activeTunnelProcess = process
+            panelChannel = channel
 
             _state.update {
                 it.copy(
                     operation = AgentOperation.RUNNING,
                     activeGatewayUrl = cleanGateway,
+                    panelServices = emptyList(),
+                    panelError = "",
                     statusMessage = "تونل Agent در حال اجرا است."
                 )
             }
@@ -584,10 +627,33 @@ class AgentProcessManager private constructor(context: Context) {
 
             tunnelMonitorJob?.cancel()
             tunnelMonitorJob = scope.launch {
-                val outJob = launch { readStream(process.inputStream, LogStream.STDOUT) {} }
+                val inputJob = launch {
+                    try {
+                        channel.writeTo(process.outputStream)
+                    } catch (_: Exception) {
+                        // A tunnel without a working decision channel must stop.
+                        if (process.isAlive) process.destroy()
+                    }
+                }
+                val outJob = launch {
+                    try {
+                        channel.readFrom(process.inputStream) { frame ->
+                            _state.update { current ->
+                                if (current.operation != AgentOperation.RUNNING || panelChannel !== channel) current
+                                else current.copy(panelServices = frame.services, panelError = frame.error)
+                            }
+                        }
+                    } catch (_: Exception) {
+                        // Never log a malformed private frame or parser exception.
+                        if (process.isAlive) process.destroy()
+                    }
+                }
                 val errJob = launch { readStream(process.errorStream, LogStream.STDERR) {} }
 
-                val exitCode = runCatching { process.waitFor() }.getOrDefault(-1)
+                val exitCode = process.waitFor()
+                panelChannel = null
+                channel.close()
+                inputJob.join()
                 outJob.join()
                 errJob.join()
 
@@ -605,6 +671,8 @@ class AgentProcessManager private constructor(context: Context) {
                     it.copy(
                         operation = AgentOperation.IDLE,
                         activeGatewayUrl = null,
+                        panelServices = emptyList(),
+                        panelError = "",
                         statusMessage = stopMsg
                     )
                 }
@@ -642,6 +710,8 @@ class AgentProcessManager private constructor(context: Context) {
         _state.update {
             it.copy(
                 operation = AgentOperation.STOPPING,
+                panelServices = emptyList(),
+                panelError = "",
                 statusMessage = "در حال توقف ایمن تونل Agent…"
             )
         }

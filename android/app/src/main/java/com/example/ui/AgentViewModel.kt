@@ -204,6 +204,14 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
         AgentForegroundService.stopTunnel(appContext)
     }
 
+    fun testPanelService(key: String, url: String, healthPath: String) {
+        processManager.testPanelService(key, url, healthPath)
+    }
+
+    fun decidePanelService(key: String, approve: Boolean) {
+        processManager.decidePanelService(key, approve)
+    }
+
     fun enrollWithToken() {
         val current = uiState.value
         val control = current.controlUrlInput.trim()

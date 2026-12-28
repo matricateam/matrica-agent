@@ -433,6 +433,8 @@ private fun TabContentHost(
                     onGatewayUrlChanged = viewModel::onGatewayUrlChanged,
                     onStartTunnel = onRequestStartTunnel,
                     onStopTunnel = viewModel::stopTunnel,
+                    onTestPanelService = viewModel::testPanelService,
+                    onDecidePanelService = viewModel::decidePanelService,
                     onRequestIgnoreBatteryOptimizations = onRequestIgnoreBatteryOptimizations,
                     onAddResourceClick = viewModel::openAddResourceDialog,
                     onEditResourceClick = viewModel::openEditResourceDialog,

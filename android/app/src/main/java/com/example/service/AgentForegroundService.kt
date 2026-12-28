@@ -28,7 +28,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 /**
- * Dedicated ForegroundService owning the long-running `matrica-agent run` tunnel process,
+ * Dedicated ForegroundService owning the long-running `matrica-agent run-app` tunnel process,
  * partial WakeLock lifecycle, and persistent status notification with a quick "Stop" action.
  */
 class AgentForegroundService : Service() {

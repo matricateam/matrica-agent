@@ -80,6 +80,8 @@ fun TunnelRunnerScreen(
     onGatewayUrlChanged: (String) -> Unit,
     onStartTunnel: () -> Unit,
     onStopTunnel: () -> Unit,
+    onTestPanelService: (String, String, String) -> Unit,
+    onDecidePanelService: (String, Boolean) -> Unit,
     onRequestIgnoreBatteryOptimizations: () -> Unit,
     onAddResourceClick: () -> Unit,
     onEditResourceClick: (LocalResource) -> Unit,
@@ -152,6 +154,14 @@ fun TunnelRunnerScreen(
                 )
             }
         }
+
+        PanelConfirmationsCard(
+            services = uiState.runtime.panelServices,
+            error = uiState.runtime.panelError,
+            isRunning = isRunning,
+            onTest = onTestPanelService,
+            onDecision = onDecidePanelService
+        )
 
         // Local Resources Editor Card (resources.json)
         MatricaCard {
