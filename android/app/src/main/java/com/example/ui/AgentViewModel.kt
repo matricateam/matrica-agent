@@ -1,6 +1,10 @@
 package com.example.ui
 
 import android.app.Application
+import com.example.agent.ConnectionProfile
+import java.io.File
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import android.os.PowerManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -41,6 +45,9 @@ data class ResourceDialogState(
 )
 
 data class MatricaUiState(
+    val profiles: List<ConnectionProfile> = emptyList(),
+    val selectedId: String = "",
+    val loadingProfiles: Boolean = true,
     val selectedTab: AppTab = AppTab.STATUS,
     val runtime: AgentRuntimeState = AgentRuntimeState(),
     val resources: List<LocalResource> = emptyList(),
@@ -64,6 +71,9 @@ data class MatricaUiState(
 }
 
 private data class FormDraftState(
+    val profiles: List<ConnectionProfile> = emptyList(),
+    val selectedId: String = "",
+    val loadingProfiles: Boolean = true,
     val selectedTab: AppTab = AppTab.STATUS,
     val gatewayUrlInput: String = "",
     val gatewayUrlError: String? = null,
@@ -99,6 +109,9 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
         draftState
     ) { runtime, resources, draft ->
         MatricaUiState(
+            profiles = draft.profiles,
+            selectedId = draft.selectedId,
+            loadingProfiles = draft.loadingProfiles,
             selectedTab = draft.selectedTab,
             runtime = runtime,
             resources = resources,
@@ -122,20 +135,119 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
         )
     )
 
+    private val catalog = processManager.catalog
+
     init {
         viewModelScope.launch {
-            val savedGateway = settingsRepository.gatewayUrlFlow.first()
-            val savedControl = settingsRepository.controlUrlFlow.first()
-            draftState.update {
-                it.copy(
-                    gatewayUrlInput = savedGateway,
-                    controlUrlInput = savedControl
-                )
+            processManager.profileLock.withLock {
+                try {
+                    val selected = settingsRepository.selected.first() ?: migrate()
+                    val current = loadSelection(selected)
+                    if (processManager.firstLaunch.getAndSet(false) && current?.canAutoConnect == true &&
+                        processManager.state.value.operation == AgentOperation.IDLE) {
+                        launchService(current.id, current.gateway)
+                    }
+                } catch (e: Exception) {
+                    draftState.update { it.copy(loadingProfiles = false) }
+                    emitMessage("بارگذاری پروفایل یا اتصال خودکار انجام نشد.")
+                }
             }
         }
-        viewModelScope.launch {
-            resourcesRepository.loadResources()
-            processManager.refreshStatus()
+    }
+
+    private suspend fun migrate(): String {
+        val profiles = catalog.list()
+        val previous = profiles.singleOrNull { it.legacy }
+        val control = settingsRepository.controlUrlFlow.first()
+        val gateway = settingsRepository.gatewayUrlFlow.first()
+        // Only fill missing values. If interrupted before DataStore commit, retry safely.
+        val id = when {
+            previous != null -> {
+                if (previous.control.isEmpty() || previous.gateway.isEmpty()) {
+                    catalog.update(previous.id, control.takeIf { previous.control.isEmpty() },
+                        gateway.takeIf { previous.gateway.isEmpty() })
+                }
+                previous.id
+            }
+            profiles.isEmpty() -> catalog.create("پیش‌فرض", control, gateway)
+            profiles.size == 1 -> profiles.single().id
+            else -> ""
+        }
+        check(id.isEmpty() || catalog.list().any { it.id == id })
+        settingsRepository.select(id)
+        return id
+    }
+
+    private suspend fun loadSelection(id: String): ConnectionProfile? {
+        val profiles = catalog.list()
+        val profile = profiles.singleOrNull { it.id == id }
+        if (processManager.state.value.operation == AgentOperation.IDLE) {
+            processManager.select(profile)
+        } else {
+            check(processManager.selectedId == id)
+        }
+        if (profile != null) resourcesRepository.select(File(profile.status.configDirPath))
+        draftState.value = FormDraftState(
+            profiles = profiles, selectedId = profile?.id.orEmpty(), loadingProfiles = false,
+            controlUrlInput = profile?.control.orEmpty(), gatewayUrlInput = profile?.gateway.orEmpty(),
+            isIgnoringBatteryOptimizations = queryBatteryOptimizationIgnored()
+        )
+        return profile
+    }
+
+    // Reject overlapping actions instead of executing a stale form after a switch.
+    private fun exclusive(block: suspend (String) -> Unit) {
+        val expected = draftState.value.selectedId
+        if (!processManager.profileLock.tryLock()) return
+        viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            try {
+                check(expected == processManager.selectedId && !draftState.value.loadingProfiles)
+                check(processManager.state.value.operation == AgentOperation.IDLE)
+                block(expected)
+            } catch (e: Exception) {
+                emitMessage("عملیات انجام نشد. وضعیت اتصال و نشانی‌های پروفایل را بررسی کنید.")
+            } finally {
+                processManager.profileLock.unlock()
+            }
+        }
+    }
+
+    private fun changeProfile(action: suspend (String) -> String) = exclusive { old ->
+        draftState.update { it.copy(loadingProfiles = true) }
+        try {
+            val next = action(old)
+            settingsRepository.select(next)
+            loadSelection(next)
+        } catch (e: Exception) {
+            loadSelection(settingsRepository.selected.first().orEmpty())
+            throw e
+        } finally {
+            draftState.update { it.copy(loadingProfiles = false) }
+        }
+    }
+
+    fun createProfile(name: String) = changeProfile { catalog.create(name.trim()) }
+    fun selectProfile(id: String) = changeProfile {
+        check(catalog.list().any { p -> p.id == id })
+        id
+    }
+
+    fun deleteProfile(id: String) = changeProfile { current ->
+        check(current == id && id.isNotEmpty())
+        catalog.delete(id)
+        ""
+    }
+
+    fun saveProfile(control: String, gateway: String, auto: Boolean) = changeProfile { id ->
+        require(id.isNotEmpty() && (!auto || gateway.trim().startsWith("https://")))
+        catalog.update(id, control.trim(), gateway.trim(), auto)
+        id
+    }
+
+    private suspend fun launchService(id: String, gateway: String) {
+        AgentForegroundService.startTunnel(appContext, gateway, id)
+        withTimeoutOrNull(5000) {
+            processManager.state.first { it.operation != AgentOperation.IDLE }
         }
     }
 
@@ -194,9 +306,9 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        viewModelScope.launch {
-            settingsRepository.saveGatewayUrl(gateway)
-            AgentForegroundService.startTunnel(appContext, gateway)
+        exclusive { id ->
+            catalog.update(id, gateway = gateway)
+            launchService(id, gateway)
         }
     }
 
@@ -235,8 +347,8 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
         // Clear token input from UI state immediately before running process.
         draftState.update { it.copy(tokenInput = "", tokenError = null) }
 
-        viewModelScope.launch {
-            settingsRepository.saveControlUrl(control)
+        exclusive { id ->
+            catalog.update(id, control = control)
             val result = processManager.enrollWithToken(control, token)
             result.onSuccess { emitMessage(it) }
                 .onFailure { emitMessage(it.message ?: "ثبت دستگاه ناموفق بود.") }
@@ -254,8 +366,8 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        viewModelScope.launch {
-            settingsRepository.saveControlUrl(control)
+        exclusive { id ->
+            catalog.update(id, control = control)
             val result = processManager.enrollHeadless(control)
             result.onSuccess { emitMessage(it) }
                 .onFailure { emitMessage(it.message ?: "ثبت با کد تطبیق تکمیل نشد.") }
@@ -290,8 +402,8 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
         // Clear token input immediately so it never lingers in state.
         draftState.update { it.copy(tokenInput = "", tokenError = null) }
 
-        viewModelScope.launch {
-            settingsRepository.saveControlUrl(control)
+        exclusive { id ->
+            catalog.update(id, control = control)
             val result = processManager.recover(control, token, nodeId)
             result.onSuccess {
                 draftState.update { state -> state.copy(recoveryNodeIdInput = "") }
@@ -312,7 +424,8 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
 
     fun confirmResetLocalCredential() {
         draftState.update { it.copy(showResetConfirmDialog = false) }
-        viewModelScope.launch {
+        exclusive { selected ->
+            check(selected.isNotEmpty())
             val result = processManager.resetLocalCredential()
             result.onSuccess { emitMessage(it) }
                 .onFailure { emitMessage(it.message ?: "حذف اعتبار محلی ناموفق بود.") }
@@ -383,7 +496,8 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        viewModelScope.launch {
+        exclusive { selected ->
+            check(selected.isNotEmpty())
             val result = resourcesRepository.upsertResource(
                 originalId = dialog.originalId,
                 resource = LocalResource(id = id, url = url, healthPath = healthPath)
@@ -404,7 +518,8 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteResource(id: String) {
-        viewModelScope.launch {
+        exclusive { selected ->
+            check(selected.isNotEmpty())
             val result = resourcesRepository.deleteResource(id)
             result.onSuccess { emitMessage("Resource حذف شد.") }
                 .onFailure { emitMessage(it.message ?: "حذف Resource ناموفق بود.") }

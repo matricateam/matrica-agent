@@ -25,10 +25,15 @@ import java.nio.charset.StandardCharsets
  */
 class ResourcesRepository private constructor(context: Context) {
 
-    private val configDir: File = File(
-        context.applicationContext.filesDir,
-        AgentProcessManager.CONFIG_DIR_NAME
-    )
+    private val root = File(context.applicationContext.filesDir, AgentProcessManager.CONFIG_DIR_NAME)
+    private lateinit var configDir: File
+
+    suspend fun select(directory: File) {
+        require(directory == root || directory.parentFile == File(root, "profiles"))
+        _resources.value = emptyList()
+        configDir = directory
+        loadResources()
+    }
 
     val resourcesFile: File
         get() = File(configDir, RESOURCES_FILE_NAME)

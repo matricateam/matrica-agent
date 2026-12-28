@@ -51,7 +51,12 @@ class AgentForegroundService : Service() {
         when (intent?.action) {
             ACTION_START -> {
                 val gatewayUrl = intent.getStringExtra(EXTRA_GATEWAY_URL).orEmpty()
-                handleStart(gatewayUrl)
+                if (intent.getStringExtra(EXTRA_PROFILE) == processManager.selectedId &&
+                    processManager.selectedId.isNotEmpty()) {
+                    handleStart(gatewayUrl)
+                } else if (processManager.state.value.operation == AgentOperation.IDLE) {
+                    stopSelf()
+                }
             }
             ACTION_STOP -> {
                 handleStop()
@@ -241,16 +246,18 @@ class AgentForegroundService : Service() {
     companion object {
         const val ACTION_START = "com.example.action.START_TUNNEL"
         const val ACTION_STOP = "com.example.action.STOP_TUNNEL"
+        private const val EXTRA_PROFILE = "profile_id"
         const val EXTRA_GATEWAY_URL = "extra_gateway_url"
 
         private const val CHANNEL_ID = "matrica_agent_tunnel_channel"
         private const val NOTIFICATION_ID = 1001
         private const val WAKELOCK_TAG = "MatricaAgent::TunnelWakeLock"
 
-        fun startTunnel(context: Context, gatewayUrl: String) {
+        fun startTunnel(context: Context, gatewayUrl: String, profileId: String) {
             val intent = Intent(context, AgentForegroundService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_GATEWAY_URL, gatewayUrl)
+                putExtra(EXTRA_PROFILE, profileId)
             }
             ContextCompat.startForegroundService(context, intent)
         }
