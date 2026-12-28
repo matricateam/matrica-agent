@@ -42,7 +42,22 @@ data class LocalResource(
     val healthPath: String? = null
 )
 
+data class PanelService(
+    val key: String,
+    val id: String,
+    val name: String,
+    val kind: String,
+    val url: String,
+    val healthPath: String,
+    val message: String,
+    val tested: Boolean,
+    val pending: Boolean,
+    val active: Boolean
+)
+
 data class AgentRuntimeState(
+    val panelServices: List<PanelService> = emptyList(),
+    val panelError: String = "",
     val operation: AgentOperation = AgentOperation.IDLE,
     val status: DeviceStatus = DeviceStatus(),
     val activePairingCode: String? = null,

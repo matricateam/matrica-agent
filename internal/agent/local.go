@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/matricateam/matrica-agent/internal/atomicfile"
 	"maps"
 	"net/http"
 	"net/url"
@@ -15,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/matricateam/matrica-agent/internal/atomicfile"
 )
 
 type syncTunnelKey struct{}
@@ -56,9 +57,10 @@ type LocalRequest struct {
 	Key, ID, Name, Kind, Message string
 	Target                       Resource
 	Tested                       bool
+	Testing                      bool
 	Pending                      bool
+	Active                       bool
 	pending                      confirmation
-	active                       bool
 }
 
 func (r LocalRequest) Host() string {
@@ -140,7 +142,7 @@ func (l *LocalServices) allowed(id string, h http.Header, t *routeTable, rt *Run
 		return len(v) == 0
 	}
 	r := l.items[id]
-	return r != nil && r.active && len(v) == 1 && v[0] == strconv.FormatUint(d.Revision, 10)
+	return r != nil && r.Active && len(v) == 1 && v[0] == strconv.FormatUint(d.Revision, 10)
 }
 func (l *LocalServices) publish() bool {
 	var routes []Resource
@@ -150,7 +152,7 @@ func (l *LocalServices) publish() bool {
 		}
 	}
 	for _, r := range l.items {
-		if r.active {
+		if r.Active {
 			target := r.Target
 			target.private = true
 			routes = append(routes, target)
@@ -201,7 +203,7 @@ func (l *LocalServices) receive(ch <-chan confirmation, m readinessInbound) bool
 				continue
 			}
 			if d.Approved && m.State == "active" {
-				r.active = true
+				r.Active = true
 				r.Message = "تأیید شد"
 				r.pending = confirmation{}
 				return l.publish()
@@ -265,26 +267,26 @@ func (l *LocalServices) receive(ch <-chan confirmation, m readinessInbound) bool
 	return l.publish()
 }
 func eligible(d desired) bool { return d.State == "pending_local" || d.State == "active" }
-func (l *LocalServices) Requests() []LocalRequest {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	var result []LocalRequest
-	for _, r := range l.items {
-		if !r.active {
-			copy := *r
-			copy.Pending = r.pending.Event != ""
-			result = append(result, copy)
-		}
-	}
-	slices.SortFunc(result, func(a, b LocalRequest) int { return strings.Compare(a.ID, b.ID) })
-	return result
+
+// Snapshot returns all current services from the same point in the tunnel lifecycle.
+func (l *LocalServices) Snapshot() []LocalRequest {
+	return l.snapshot(true, true)
 }
+
+func (l *LocalServices) Requests() []LocalRequest {
+	return l.snapshot(true, false)
+}
+
 func (l *LocalServices) Active() []LocalRequest {
+	return l.snapshot(false, true)
+}
+
+func (l *LocalServices) snapshot(includeRequests, includeActive bool) []LocalRequest {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var result []LocalRequest
 	for _, r := range l.items {
-		if r.active {
+		if (r.Active && includeActive) || (!r.Active && includeRequests) {
 			copy := *r
 			copy.Pending = r.pending.Event != ""
 			result = append(result, copy)
@@ -297,7 +299,7 @@ func (l *LocalServices) Decide(key string, approve bool) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for id, r := range l.items {
-		if key != r.Key || r.active || r.pending.Event != "" || approve && !r.Tested {
+		if key != r.Key || r.Active || r.pending.Event != "" || approve && !r.Tested {
 			continue
 		}
 		next := maps.Clone(l.saved)
@@ -325,7 +327,7 @@ func (l *LocalServices) Test(ctx context.Context, key, address, path string) err
 	l.mu.Lock()
 	var item *LocalRequest
 	for _, r := range l.items {
-		if r.Key == key && !r.active && r.pending.Event == "" {
+		if r.Key == key && !r.Active && r.pending.Event == "" {
 			item = r
 			break
 		}
@@ -335,6 +337,7 @@ func (l *LocalServices) Test(ctx context.Context, key, address, path string) err
 		return errors.New("درخواست معتبر نیست")
 	}
 	item.Tested = false
+	item.Testing = true
 	item.Key = newEventID()
 	ticket := item.Key
 	item.Target = Resource{ID: item.ID, URL: address, HealthPath: path}
@@ -346,6 +349,7 @@ func (l *LocalServices) Test(ctx context.Context, key, address, path string) err
 	if item.Key != ticket || l.items[item.ID] != item {
 		return errors.New("درخواست تغییر کرد")
 	}
+	item.Testing = false
 	item.Tested = e == nil
 	item.Message = "آزمون موفق بود"
 	if e != nil {

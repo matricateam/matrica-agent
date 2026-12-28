@@ -62,6 +62,10 @@ func main() {
 	if desktopMain != nil {
 		os.Exit(desktopMain(os.Args[1:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "run-app" {
+		// Let the app bridge handle an abandoned stdout pipe as a write error.
+		signal.Ignore(syscall.SIGPIPE)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	os.Exit(run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr, time.Now))
@@ -81,7 +85,12 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runProfile(args, stdout, stderr)
 	}
 	if cmd == "run" {
-		return runTunnel(ctx, args, stderr, now)
+		return runTunnel(ctx, args, stderr, now, false)
+	}
+	if cmd == "run-app" {
+		return runAppTunnel(ctx, stdin, stdout, stderr, func(ctx context.Context) int {
+			return runTunnel(ctx, args, stderr, now, true)
+		})
 	}
 	if cmd == "gui" {
 		return runGUI(ctx, args, stdout, stderr, now)

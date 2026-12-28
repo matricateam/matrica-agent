@@ -19,30 +19,36 @@ import (
 	"github.com/matricateam/matrica-agent/internal/profile"
 )
 
-func runTunnel(ctx context.Context, args []string, stderr io.Writer, now func() time.Time) int {
-	fs := flag.NewFlagSet("matrica-agent run", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+func runTunnel(ctx context.Context, args []string, stderr io.Writer, now func() time.Time, app bool) int {
+	command, flagOutput := "matrica-agent run", stderr
+	if app {
+		command, flagOutput = "matrica-agent run-app", io.Discard
+	}
+	fs := flag.NewFlagSet(command, flag.ContinueOnError)
+	fs.SetOutput(flagOutput)
 	gateway := fs.String("gateway", os.Getenv("MATRICA_GATEWAY_URL"), "نشانی HTTPS درگاه")
 	resourceFile := fs.String("resources", "", "مسیر فایل JSON سرویس‌های محلی")
 	configDir := fs.String("config-dir", "", "پوشهٔ نگه‌داری اعتبار")
 	profileID := fs.String("profile", "", "شناسهٔ محلی پروفایل")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
+	err := fs.Parse(args)
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
 	}
-	if fs.NArg() != 0 {
-		fs.Usage()
+	if err != nil || fs.NArg() != 0 {
+		if app {
+			fmt.Fprintln(stderr, "گزینه‌های اجرای تونل نامعتبر است.")
+		} else if err == nil {
+			fs.Usage()
+		}
 		return 2
 	}
 	catalog, err := profile.Open(*configDir)
 	if err != nil {
-		return fail(stderr, err)
+		return failTunnelProfile(stderr, err, app)
 	}
 	p, err := catalog.Resolve(*profileID, false)
 	if err != nil {
-		return fail(stderr, err)
+		return failTunnelProfile(stderr, err, app)
 	}
 	*gateway = cliSetting(fs, "gateway", *gateway, p.Gateway)
 	if *gateway == "" {
@@ -73,7 +79,7 @@ func runTunnel(ctx context.Context, args []string, stderr io.Writer, now func() 
 	if !hasOverride {
 		*resourceFile, err = p.ResourcePath()
 		if err != nil {
-			return fail(stderr, err)
+			return failTunnelProfile(stderr, err, app)
 		}
 	}
 	resources, err := loadResources(*resourceFile)
@@ -131,7 +137,19 @@ func runTunnel(ctx context.Context, args []string, stderr io.Writer, now func() 
 		fmt.Fprintln(stderr, "نشست جدید این دستگاه جایگزین نشست فعلی شد.")
 		return 0
 	}
-	fmt.Fprintln(stderr, "اجرای Tunnel متوقف شد.", err)
+	if app {
+		fmt.Fprintln(stderr, "اجرای تونل متوقف شد. نشانی Gateway و تنظیمات دستگاه را بررسی کنید.")
+	} else {
+		fmt.Fprintln(stderr, "اجرای Tunnel متوقف شد.", err)
+	}
+	return 1
+}
+
+func failTunnelProfile(stderr io.Writer, err error, app bool) int {
+	if !app || errors.Is(err, profile.ErrNotFound) {
+		return fail(stderr, err)
+	}
+	fmt.Fprintln(stderr, "خواندن تنظیمات پروفایل ممکن نشد.")
 	return 1
 }
 
