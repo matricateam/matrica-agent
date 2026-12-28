@@ -15,15 +15,39 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/matricateam/matrica-agent/internal/agent"
 	"github.com/matricateam/matrica-agent/internal/credstore"
 	"github.com/matricateam/matrica-agent/internal/profile"
 )
+
+var (
+	enrollTokenPattern  = regexp.MustCompile(`^enr_[A-Za-z0-9_-]+$`)
+	recoverTokenPattern = regexp.MustCompile(`^rec_[A-Za-z0-9_-]+$`)
+)
+
+func sanitizeToken(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n") {
+		return "", false
+	}
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, trimmed)
+	if cleaned == "" {
+		return "", false
+	}
+	return cleaned, true
+}
 
 //go:embed gui.html
 var guiHTML string
@@ -160,6 +184,8 @@ func openGUI(url string) {
 		cmd = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", url)
 	case "linux":
 		cmd = exec.Command("xdg-open", url)
+	case "darwin":
+		cmd = exec.Command("/usr/bin/open", url)
 	default:
 		return
 	}
@@ -445,7 +471,6 @@ func (g *agentGUI) apply(action string, settings guiSettings, token, node string
 	settings.Control = strings.TrimSpace(settings.Control)
 	settings.Gateway = strings.TrimSpace(settings.Gateway)
 	settings.Resources = strings.TrimSpace(settings.Resources)
-	token = strings.TrimSpace(token)
 	g.message = ""
 	if action == "reset" {
 		var err error
@@ -465,9 +490,21 @@ func (g *agentGUI) apply(action string, settings guiSettings, token, node string
 		g.message = "نشانی درگاه را وارد کنید."
 		return true
 	}
-	if action != "start" && (settings.Control == "" || token == "" || strings.ContainsAny(token, "\r\n")) {
-		g.message = "نشانی Control و توکن یک‌خطی را وارد کنید."
-		return true
+	if action != "start" {
+		cleanToken, ok := sanitizeToken(token)
+		if settings.Control == "" || !ok {
+			g.message = "نشانی Control و توکن یک‌خطی را وارد کنید."
+			return true
+		}
+		if action == "enroll" && (len(cleanToken) > 128 || !enrollTokenPattern.MatchString(cleanToken)) {
+			g.message = "قالب توکن ثبت معتبر نیست. توکن ثبت باید با enr_ شروع شود و فقط شامل حروف انگلیسی، رقم، - و _ باشد."
+			return true
+		}
+		if action == "recover" && (len(cleanToken) > 128 || !recoverTokenPattern.MatchString(cleanToken)) {
+			g.message = "قالب توکن بازیابی معتبر نیست. توکن بازیابی باید با rec_ شروع شود و فقط شامل حروف انگلیسی، رقم، - و _ باشد."
+			return true
+		}
+		token = cleanToken
 	}
 	settings, err := g.prepareGUIProfile(action, settings)
 	if err != nil {

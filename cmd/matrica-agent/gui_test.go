@@ -20,6 +20,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/hashicorp/yamux"
 	"github.com/matricateam/matrica-agent/internal/credstore"
+	"github.com/matricateam/matrica-agent/internal/profile"
 )
 
 func TestGUIEnrollmentAndRequestIsolation(t *testing.T) {
@@ -294,6 +295,78 @@ func TestGUIExitCancelsContext(t *testing.T) {
 	}
 }
 
+func TestGUITokenSanitizationAndValidation(t *testing.T) {
+	const cleanToken = "rec_gui_fixture-01"
+	const dirtyToken = "\u2066\u200e rec_gui_fixture-01 \u200f\u2069"
+	now := time.Now().UTC()
+	var calls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var request struct {
+			Token string `json:"recovery_token"`
+		}
+		if r.URL.Path != "/agent/v1/recovery" || json.NewDecoder(r.Body).Decode(&request) != nil || request.Token != cleanToken {
+			t.Errorf("unexpected recovery request on %q", r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = fmt.Fprintf(w, `{"node_id":"node_gui","credential_id":"cred_new","credential_secret":"dc_new","issued_at":%q,"expires_at":%q}`,
+			now.Format(time.RFC3339), now.Add(time.Hour).Format(time.RFC3339))
+	}))
+	defer server.Close()
+
+	catalog, err := profile.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := catalog.Create("Recovery", profile.Settings{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Store.Save(credstore.Record{
+		NodeID: "node_gui", CredentialID: "cred_old", Secret: "dc_old",
+		IssuedAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gui := &agentGUI{ctx: context.Background(), runner: run, now: time.Now, catalog: &catalog}
+	gui.setProfile(p)
+
+	// A mismatched token must neither reach Control Plane nor save the form settings.
+	gui.apply("recover", guiSettings{Control: server.URL}, "enr_wrong_prefix", "", &p.ID)
+	if calls != 0 || !strings.Contains(gui.view().Message, "rec_") {
+		t.Fatalf("expected local rejection for wrong prefix, calls=%d message=%q", calls, gui.view().Message)
+	}
+	gui.apply("enroll", guiSettings{Control: server.URL}, "rec_wrong_prefix", "", &p.ID)
+	if calls != 0 || !strings.Contains(gui.view().Message, "enr_") {
+		t.Fatalf("expected local rejection for enroll wrong prefix, calls=%d message=%q", calls, gui.view().Message)
+	}
+
+	saved, err := catalog.Resolve(p.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Control != "" {
+		t.Fatal("invalid tokens changed the stored profile settings")
+	}
+
+	gui.apply("recover", guiSettings{Control: server.URL}, dirtyToken, "", &p.ID)
+	if done := gui.pending(); done != nil {
+		<-done
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 recovery request, got %d (message=%q)", calls, gui.view().Message)
+	}
+	rec, err := p.Store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.NodeID != "node_gui" || rec.CredentialID != "cred_new" {
+		t.Fatal("recovery did not update the selected profile credential")
+	}
+}
+
 func TestGUILocalServicePersianDisplayRetryApproveAndReject(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -313,8 +386,15 @@ func TestGUILocalServicePersianDisplayRetryApproveAndReject(t *testing.T) {
 	defer target.Close()
 
 	expires := time.Now().Add(time.Hour)
-	store := &credstore.Store{Dir: t.TempDir()}
-	if err := store.Save(credstore.Record{
+	catalog, err := profile.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := catalog.Create("Service confirmation", profile.Settings{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Store.Save(credstore.Record{
 		NodeID: "node_gui_sync", CredentialID: "cred_gui_sync", Secret: "dc_gui_sync_fixture",
 		IssuedAt: time.Now(), ExpiresAt: expires,
 	}); err != nil {
@@ -385,14 +465,15 @@ func TestGUILocalServicePersianDisplayRetryApproveAndReject(t *testing.T) {
 	}))
 	defer gateway.Close()
 
-	cert := filepath.Join(store.Dir, "gateway.pem")
+	cert := filepath.Join(p.Store.Dir, "gateway.pem")
 	if err := os.WriteFile(cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: gateway.Certificate().Raw}), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("MATRICA_GATEWAY_CA_FILE", cert)
 	t.Setenv("MATRICA_OTLP_URL", "")
 
-	gui := &agentGUI{ctx: ctx, runner: run, now: time.Now, store: store, host: "127.0.0.1:8080", path: "/test-key/"}
+	gui := &agentGUI{ctx: ctx, runner: run, now: time.Now, catalog: &catalog, host: "127.0.0.1:8080", path: "/test-key/"}
+	gui.setProfile(p)
 	origin := "http://" + gui.host
 	postForm := func(values url.Values) {
 		t.Helper()
@@ -415,8 +496,13 @@ func TestGUILocalServicePersianDisplayRetryApproveAndReject(t *testing.T) {
 		return w.Body.String()
 	}
 
-	postForm(url.Values{"action": {"start"}, "gateway": {gateway.URL}})
-	defer postForm(url.Values{"action": {"stop"}})
+	postForm(url.Values{"action": {"start"}, "current_profile": {p.ID}, "gateway": {gateway.URL}})
+	defer func() {
+		postForm(url.Values{"action": {"stop"}, "current_profile": {p.ID}})
+		if done := gui.pending(); done != nil {
+			<-done
+		}
+	}()
 
 	deadline := time.Now().Add(5 * time.Second)
 	for len(gui.services.Requests()) < 2 && time.Now().Before(deadline) {
@@ -479,5 +565,16 @@ func TestGUILocalServicePersianDisplayRetryApproveAndReject(t *testing.T) {
 	}
 	if strings.Contains(page, "res_reject") {
 		t.Fatalf("rejected service should not remain on page")
+	}
+	state, err := os.ReadFile(filepath.Join(p.Store.Dir, "local-services.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bindings map[string]json.RawMessage
+	if err := json.Unmarshal(state, &bindings); err != nil {
+		t.Fatal(err)
+	}
+	if len(bindings) != 1 || bindings["res_approve"] == nil {
+		t.Fatal("the selected profile did not save only the approved service")
 	}
 }

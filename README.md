@@ -4,7 +4,7 @@
 
 ## شروع کار
 
-- [انتشار، نصب و پذیرش اجرای بومی](docs/native-agent.md) برای Linux، Windows و Android.
+- [انتشار، نصب و پذیرش اجرای بومی](docs/native-agent.md) برای Linux، Windows، macOS و Android.
 
 - [معماری اجرایی Agent](docs/architecture/agent-runtime.md) مرز اجزا و مسیر آزمون را توضیح می‌دهد. برای ساخت و آزمون مدل نشست از ریشهٔ مخزن `go build ./...` و `go test ./...` را اجرا کنید.
 
