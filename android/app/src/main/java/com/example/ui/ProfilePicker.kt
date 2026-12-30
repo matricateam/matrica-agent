@@ -10,6 +10,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.res.stringResource
+import com.example.R
+import com.example.model.CredentialState
 
 @Composable
 fun ProfilePicker(state: MatricaUiState, vm: AgentViewModel) {
@@ -65,7 +68,14 @@ fun ProfilePicker(state: MatricaUiState, vm: AgentViewModel) {
                             OutlinedButton(
                                 onClick = { mode = ""; vm.selectProfile(item.id) },
                                 enabled = item.id != state.selectedId, modifier = Modifier.fillMaxWidth()
-                            ) { Text(item.name + " · " + item.id.takeLast(6)) }
+                            ) {
+                                Column {
+                                    Text(item.name + " · " + item.id.takeLast(6))
+                                    if (item.status.credentialState == CredentialState.UNREADABLE) {
+                                        Text(stringResource(R.string.credential_unreadable))
+                                    }
+                                }
+                            }
                         }
                         Button({ mode = "create" }) { Text("ساخت پروفایل") }
                         if (profile != null) {

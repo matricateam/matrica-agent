@@ -60,6 +60,9 @@ class AgentForegroundService : Service() {
                     processManager.selectedId.isNotEmpty()) {
                     handleStart(gatewayUrl)
                 } else {
+                    // Even a stale request arrived through startForegroundService.
+                    startAsForeground(buildNotification(AgentOperation.STOPPING, null))
+                    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                     stopSelf(startId)
                 }
             }

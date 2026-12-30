@@ -165,17 +165,20 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
             previous != null -> {
                 if (previous.control.isEmpty() || previous.gateway.isEmpty()) {
                     catalog.update(previous.id, control.takeIf { previous.control.isEmpty() },
-                        gateway.takeIf { previous.gateway.isEmpty() })
+                        gateway.takeIf { previous.gateway.isEmpty() }, migrateEndpoints = true)
                 }
                 previous.id
             }
             profiles.isEmpty() && (control.isNotBlank() || gateway.isNotBlank()) ->
-                catalog.create("پیش‌فرض", control, gateway)
+                catalog.create("پیش‌فرض", control, gateway, migrateEndpoints = true)
             profiles.size == 1 && profiles.single().name == "پیش‌فرض" -> profiles.single().id
             else -> ""
         }
-        check(id.isEmpty() || catalog.list().any { it.id == id })
+        val migrated = if (id.isEmpty()) null else catalog.list().single { it.id == id }
         settingsRepository.select(id)
+        if (migrated != null && gateway.isNotBlank() && migrated.gateway.isEmpty()) {
+            emitMessage("نشانی درگاه قبلی پذیرفته نشد. نشانی HTTPS را در تنظیمات پروفایل وارد کنید.")
+        }
         return id
     }
 
@@ -291,14 +294,18 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
         val current = uiState.value
         val gateway = current.gatewayUrlInput.trim()
 
-        if (!UrlValidator.isValidSecureEndpoint(gateway)) {
+        if (!gateway.startsWith("https://") || !UrlValidator.isValidSecureEndpoint(gateway)) {
             draftState.update {
-                it.copy(gatewayUrlError = "نشانی Gateway باید با https:// آغاز شود (یا http:// برای localhost/127.0.0.1).")
+                it.copy(gatewayUrlError = "نشانی Gateway باید با https:// آغاز شود.")
             }
             return
         }
         if (!current.runtime.status.binaryAvailable) {
             emitMessage("فایل اجرایی بومی libmatrica_agent.so در APK یافت نشد.")
+            return
+        }
+        if (current.runtime.status.credentialState == CredentialState.UNREADABLE) {
+            emitMessage("اعتبار این پروفایل قابل خواندن نیست. آن را در بخش ثبت و بازیابی بازنشانی کنید.")
             return
         }
         if (!current.isEnrolled) {

@@ -16,6 +16,7 @@ class ProfileTest {
         )
         assertTrue(profile.canAutoConnect)
         assertFalse(profile.copy(auto = false).canAutoConnect)
+        assertFalse(profile.copy(status = DeviceStatus(credentialState = CredentialState.UNREADABLE)).canAutoConnect)
         assertFalse(profile.copy(gateway = "http://example.test").canAutoConnect)
         assertFalse(profile.copy(gateway = "").canAutoConnect)
         assertFalse(profile.copy(status = DeviceStatus()).canAutoConnect)

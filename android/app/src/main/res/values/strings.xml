@@ -34,6 +34,7 @@
     <string name="label_binary_status">فایل اجرایی بومی</string>
     <string name="credential_present">موجود و معتبر</string>
     <string name="credential_expired">منقضی شده</string>
+    <string name="credential_unreadable">اعتبار قابل خواندن نیست</string>
     <string name="credential_missing">ثبت نشده</string>
     <string name="binary_ready">آمادهٔ اجرا (arm64-v8a)</string>
     <string name="binary_missing">یافت نشد (libmatrica_agent.so)</string>

@@ -57,15 +57,19 @@ class ProfileCatalog(private val root: File, private val start: (List<String>) -
     suspend fun status(id: String) =
         decode(execute(listOf("status", "--json", "--profile", id))).single { it.id == id }.status
 
-    suspend fun create(name: String, control: String = "", gateway: String = "") =
-        execute(listOf("profile", "create", "--name", name, "--control", control, "--gateway", gateway))
+    suspend fun create(name: String, control: String = "", gateway: String = "", migrateEndpoints: Boolean = false) =
+        execute(buildList {
+            addAll(listOf("profile", "create", "--name", name, "--control", control, "--gateway", gateway))
+            if (migrateEndpoints) add("--migrate-endpoints")
+        })
 
-    suspend fun update(id: String, control: String? = null, gateway: String? = null, auto: Boolean? = null) {
+    suspend fun update(id: String, control: String? = null, gateway: String? = null, auto: Boolean? = null, migrateEndpoints: Boolean = false) {
         execute(buildList {
             addAll(listOf("profile", "update", "--profile", id))
             control?.let { addAll(listOf("--control", it)) }
             gateway?.let { addAll(listOf("--gateway", it)) }
             auto?.let { add("--auto-connect=" + it) }
+            if (migrateEndpoints) add("--migrate-endpoints")
         })
     }
 

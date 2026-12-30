@@ -1,19 +1,23 @@
 package com.example
 
 import android.content.Context
+import android.content.Intent
 import androidx.test.core.app.ApplicationProvider
 import com.example.agent.AgentProcessManager
 import com.example.agent.LogSanitizer
 import com.example.data.ResourcesRepository
 import com.example.model.AgentOperation
 import com.example.model.LocalResource
+import com.example.service.AgentForegroundService
 import com.example.service.ownsTunnel
 import java.io.File
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -37,6 +41,22 @@ class ProfileSafetyTest {
         assertTrue(ownsTunnel(AgentOperation.RUNNING))
         assertTrue(ownsTunnel(AgentOperation.STOPPING))
         assertFalse(ownsTunnel(AgentOperation.IDLE))
+    }
+
+    @Test
+    fun staleStartMeetsForegroundContractAndStops() {
+        val controller = Robolectric.buildService(AgentForegroundService::class.java).create()
+        try {
+            val service = controller.get()
+            val intent = Intent(AgentForegroundService.ACTION_START)
+                .putExtra("profile_id", "stale-test-profile")
+            service.onStartCommand(intent, 0, 1)
+            assertTrue(shadowOf(service).lastForegroundNotificationId > 0)
+            assertNull(shadowOf(service).lastForegroundNotification)
+            assertTrue(shadowOf(service).isStoppedBySelf)
+        } finally {
+            controller.destroy()
+        }
     }
 
     @Test

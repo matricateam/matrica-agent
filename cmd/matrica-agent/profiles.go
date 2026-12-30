@@ -28,6 +28,7 @@ func runProfile(args []string, stdout, stderr io.Writer) int {
 	dir := fs.String("config-dir", "", "پوشهٔ داده")
 	id := fs.String("profile", "", "شناسهٔ محلی پروفایل")
 	name := fs.String("name", "", "نام پروفایل")
+	migrateEndpoints := fs.Bool("migrate-endpoints", false, "انتقال نشانی‌های معتبر از تنظیمات نسخهٔ قبلی")
 	local := fs.Bool("local-only", false, "تأیید حذف دادهٔ محلی")
 	target := fs.String("to", "", "مسیر تازه برای داده‌های قابل خواندن با نسخهٔ قبلی")
 	var options profile.Settings
@@ -47,6 +48,18 @@ func runProfile(args []string, stdout, stderr io.Writer) int {
 	catalog, err := profile.Open(*dir)
 	if err != nil {
 		return fail(stderr, err)
+	}
+	if *migrateEndpoints {
+		if command != "create" && command != "update" {
+			return 2
+		}
+		controlAddress := strings.TrimSpace(options.Control)
+		if _, err := control.New(controlAddress, nil); controlAddress != "" && err != nil {
+			options.Control = ""
+		}
+		if !validProfileGateway(strings.TrimSpace(options.Gateway)) {
+			options.Gateway = ""
+		}
 	}
 	switch command {
 	case "list":
@@ -203,7 +216,7 @@ func printProfiles(profiles []profile.Profile, out, stderr io.Writer, now time.T
 				row.Credential = "PRESENT"
 			}
 		case !errors.Is(err, credstore.ErrNotFound):
-			return fail(stderr, err)
+			row.Credential = "UNREADABLE"
 		}
 		rows = append(rows, row)
 	}

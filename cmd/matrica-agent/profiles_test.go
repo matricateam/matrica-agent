@@ -176,3 +176,117 @@ func TestAndroidProfileBridge(t *testing.T) {
 		t.Fatal("shared resource changed")
 	}
 }
+
+func TestAndroidProfileListIsolatesUnreadableCredential(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC().Truncate(time.Second)
+	cli := func(args ...string) string {
+		t.Helper()
+		var out, diag bytes.Buffer
+		if code := run(context.Background(), append(args, "--config-dir", dir), strings.NewReader(""), &out, &diag, func() time.Time { return now }); code != 0 {
+			t.Fatalf("profile command failed: %s", diag.String())
+		}
+		return strings.TrimSpace(out.String())
+	}
+	healthyID := cli("profile", "create", "--name", "Healthy")
+	brokenID := cli("profile", "create", "--name", "Broken", "--gateway", "https://example.test", "--auto-connect")
+	catalog, err := profile.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	healthy, err := catalog.Resolve(healthyID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken, err := catalog.Resolve(brokenID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := credstore.Record{NodeID: "healthy-node", CredentialID: "test-id", Secret: "fake-healthy-value", IssuedAt: now, ExpiresAt: now.Add(time.Hour)}
+	if err := healthy.Store.Save(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(broken.Store.Path(), []byte("fixture-unreadable-credential"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	decode := func(output string) map[string]profileView {
+		t.Helper()
+		if strings.Contains(output, "fixture-unreadable-credential") || strings.Contains(output, record.Secret) {
+			t.Fatal("credential data in metadata")
+		}
+		var envelope struct{ Profiles []profileView }
+		if err := json.Unmarshal([]byte(output), &envelope); err != nil {
+			t.Fatal(err)
+		}
+		rows := make(map[string]profileView)
+		for _, row := range envelope.Profiles {
+			rows[row.ID] = row
+		}
+		return rows
+	}
+	rows := decode(cli("profile", "list", "--json"))
+	if len(rows) != 2 || rows[healthyID].Credential != "PRESENT" || rows[healthyID].Node != record.NodeID ||
+		rows[brokenID].Credential != "UNREADABLE" || rows[brokenID].Node != "" || rows[brokenID].Expiry != "" {
+		t.Fatalf("unexpected profile states: %+v", rows)
+	}
+	if row := decode(cli("status", "--json", "--profile", brokenID))[brokenID]; row.Credential != "UNREADABLE" {
+		t.Fatal(row)
+	}
+	cli("profile", "reset", "--profile", brokenID, "--local-only")
+	rows = decode(cli("profile", "list", "--json"))
+	if rows[brokenID].Credential != "MISSING" || rows[brokenID].Gateway != "https://example.test" {
+		t.Fatalf("reset did not preserve profile settings: %+v", rows[brokenID])
+	}
+	if got, err := healthy.Store.Load(); err != nil || got != record {
+		t.Fatal("healthy credential changed", err)
+	}
+}
+
+func TestAndroidMigrateEndpointsPreservesLegacyCredential(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC().Truncate(time.Second)
+	old := credstore.Record{NodeID: "original-node", CredentialID: "test-id", Secret: "fake-original-value", IssuedAt: now, ExpiresAt: now.Add(time.Hour)}
+	if err := (&credstore.Store{Dir: dir}).Save(old); err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := profile.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := catalog.List()
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("legacy profile not detected: %v", err)
+	}
+	id := rows[0].ID
+	cli := func(args ...string) int {
+		t.Helper()
+		return run(context.Background(), append(args, "--config-dir", dir), strings.NewReader(""), io.Discard, io.Discard, time.Now)
+	}
+	oldGateway := "http://127.0.0.1:8080"
+	args := []string{"profile", "update", "--profile", id, "--control", "https://control.example.test", "--gateway", oldGateway}
+	if cli(args...) == 0 {
+		t.Fatal("ordinary update accepted incompatible gateway")
+	}
+	// A retry before Android stores its migration marker must be safe.
+	for i := 0; i < 2; i++ {
+		if cli(append(args, "--migrate-endpoints")...) != 0 {
+			t.Fatal("endpoint migration failed")
+		}
+	}
+	migrated, err := catalog.Resolve(id, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if migrated.Gateway != "" || migrated.Control != "https://control.example.test" || migrated.AutoConnect {
+		t.Fatalf("unexpected migrated settings: %+v", migrated.Settings)
+	}
+	if got, err := migrated.Store.Load(); err != nil || got != old {
+		t.Fatal("legacy credential changed", err)
+	}
+	if cli("profile", "update", "--profile", id, "--gateway", "https://gateway.example.test") != 0 {
+		t.Fatal("cannot repair gateway")
+	}
+	if p, err := catalog.Resolve(id, false); err != nil || p.Gateway != "https://gateway.example.test" {
+		t.Fatal("repaired gateway not stored", err)
+	}
+}
