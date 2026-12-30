@@ -391,3 +391,64 @@ func TestGatewayCloseCodesAndReconnect(t *testing.T) {
 		}
 	})
 }
+
+func TestReconnectWait(t *testing.T) {
+	for _, tc := range []struct {
+		delay, retryAfter time.Duration
+		offline           bool
+		minWait, maxWait  time.Duration
+	}{
+		{1, 0, true, 1, 2},
+		{2, 0, true, 2, 3},
+		{4, 0, true, 4, 5},
+		{8, 0, true, 4, 5},
+		{30, 0, true, 4, 5},
+		{30, 0, false, 30, 31},
+		{8, 0, false, 8, 10},
+		{30, 45, false, 45, 46},
+		{30, 45, true, 45, 46},
+	} {
+		got := reconnectWait(tc.delay*time.Second, tc.retryAfter*time.Second, tc.offline)
+		if got < tc.minWait*time.Second || got >= tc.maxWait*time.Second {
+			t.Errorf("%+v: got %v", tc, got)
+		}
+	}
+}
+
+func TestGatewayRetriesAfterMissingHTTPResponse(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var attempts atomic.Int32
+	gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/_matrica/agent/v1/tunnel" {
+			return
+		}
+		if attempts.Add(1) == 1 {
+			// Drop the transport before sending any HTTP headers.
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conn.Close()
+			return
+		}
+		w.Header().Set("X-Matrica-Session-Expires-At", time.Now().Add(time.Minute).UTC().Format(time.RFC3339))
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{tunnelSubprotocol}})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer ws.CloseNow()
+		// A definitive close on the recovered tunnel must stop retries.
+		_ = ws.Close(4402, "credential_expired")
+	}))
+	defer gateway.Close()
+	err := runWithGatewayConfig(ctx, gateway.URL, DeviceCredential{
+		ID: "fixture-device", Secret: "fixture-secret", ExpiresAt: time.Now().Add(time.Minute),
+	}, Config{}, gateway.Client().Transport.(*http.Transport).Clone())
+	var notice *TunnelClose
+	if !errors.As(err, &notice) || notice.Reason != "credential_expired" || attempts.Load() != 2 {
+		t.Fatalf("attempts=%d, error=%v", attempts.Load(), err)
+	}
+}

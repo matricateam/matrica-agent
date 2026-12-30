@@ -365,6 +365,10 @@ func testTarget(ctx context.Context, kind, address, path string) error {
 	if _, e = parseValidPort(u); e != nil {
 		return errors.New("پورت نامعتبر است")
 	}
+	// Test the root once without opting the resource into periodic probes.
+	if path == "" {
+		path = "/"
+	}
 	target, e := resolveHealthProbeURL(u, path)
 	if e != nil {
 		return errors.New("مسیر سلامت معتبر نیست")

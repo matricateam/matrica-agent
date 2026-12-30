@@ -149,7 +149,8 @@ func runWithGatewayConfig(ctx context.Context, gateway string, credential Device
 	for loopCtx.Err() == nil && credential.Session.CanAttempt(time.Now()) {
 		start := time.Now()
 		retryAfter, err := rt.connect(loopCtx, origin.String(), client, headers, credential.Session)
-		if err != nil {
+		noResponse := errors.Is(err, errGatewayUnreachable)
+		if err != nil && !noResponse {
 			if errors.Is(err, errCredentialRejected) {
 				credential.Session.Reject()
 				tel.stop(errCredentialRejected)
@@ -178,8 +179,7 @@ func runWithGatewayConfig(ctx context.Context, gateway string, credential Device
 		if time.Since(start) >= 30*time.Second {
 			delay = time.Second
 		}
-		jitter := time.Duration(rand.Int64N(int64(delay / 4)))
-		wait := max(retryAfter, min(delay+jitter, 30*time.Second))
+		wait := reconnectWait(delay, retryAfter, noResponse)
 		timer := time.NewTimer(wait)
 		select {
 		case <-loopCtx.Done():
@@ -195,6 +195,19 @@ func runWithGatewayConfig(ctx context.Context, gateway string, credential Device
 		return expired
 	}
 	return nil
+}
+
+var errGatewayUnreachable = errors.New("no HTTP response from gateway")
+
+func reconnectWait(delay, retryAfter time.Duration, noResponse bool) time.Duration {
+	// A network interruption can outlast the first few attempts. Keep a
+	// jittered 4–5s polling window while offline, without shortening an
+	// explicit server delay or changing backoff after an HTTP response.
+	if noResponse {
+		delay = min(delay, 4*time.Second)
+	}
+	jitter := time.Duration(rand.Int64N(int64(delay / 4)))
+	return max(retryAfter, min(delay+jitter, 30*time.Second))
 }
 
 const (
@@ -230,7 +243,7 @@ func (rt *Runtime) connect(ctx context.Context, endpoint string, client *http.Cl
 	cancel()
 	if err != nil {
 		if response == nil {
-			return 0, nil
+			return 0, errGatewayUnreachable
 		}
 		if response.Body != nil {
 			defer response.Body.Close()
