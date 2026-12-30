@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -8,8 +9,10 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/matricateam/matrica-agent/internal/control"
+	"github.com/matricateam/matrica-agent/internal/credstore"
 	"github.com/matricateam/matrica-agent/internal/profile"
 )
 
@@ -21,9 +24,11 @@ func runProfile(args []string, stdout, stderr io.Writer) int {
 	command := args[0]
 	fs := flag.NewFlagSet("matrica-agent profile "+command, flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	machine := fs.Bool("json", false, "خروجی ساخت‌یافته")
 	dir := fs.String("config-dir", "", "پوشهٔ داده")
 	id := fs.String("profile", "", "شناسهٔ محلی پروفایل")
 	name := fs.String("name", "", "نام پروفایل")
+	migrateEndpoints := fs.Bool("migrate-endpoints", false, "انتقال نشانی‌های معتبر از تنظیمات نسخهٔ قبلی")
 	local := fs.Bool("local-only", false, "تأیید حذف دادهٔ محلی")
 	target := fs.String("to", "", "مسیر تازه برای داده‌های قابل خواندن با نسخهٔ قبلی")
 	var options profile.Settings
@@ -44,11 +49,26 @@ func runProfile(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, err)
 	}
+	if *migrateEndpoints {
+		if command != "create" && command != "update" {
+			return 2
+		}
+		controlAddress := strings.TrimSpace(options.Control)
+		if _, err := control.New(controlAddress, nil); controlAddress != "" && err != nil {
+			options.Control = ""
+		}
+		if !validProfileGateway(strings.TrimSpace(options.Gateway)) {
+			options.Gateway = ""
+		}
+	}
 	switch command {
 	case "list":
 		profiles, err := catalog.List()
 		if err != nil {
 			return fail(stderr, err)
+		}
+		if *machine {
+			return printProfiles(profiles, stdout, stderr, time.Now())
 		}
 		for _, p := range profiles {
 			fmt.Fprintf(stdout, "%s\t%s\n", p.ID, p.Name)
@@ -85,6 +105,13 @@ func runProfile(args []string, stdout, stderr io.Writer) int {
 		}); err != nil {
 			return fail(stderr, err)
 		}
+	case "reset":
+		if *id == "" || !*local {
+			return 2
+		}
+		if err := catalog.ClearCredential(*id); err != nil {
+			return fail(stderr, err)
+		}
 	case "delete":
 		if *id == "" || !*local {
 			fmt.Fprintln(stderr, "حذف محلی به --profile ID و --local-only نیاز دارد. لغو دسترسی سرور از داشبورد انجام می‌شود.")
@@ -108,7 +135,8 @@ func runProfile(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-const profileUsage = `  matrica-agent profile list [--config-dir DIR]
+const profileUsage = `  matrica-agent profile list [--config-dir DIR] [--json]
+  matrica-agent profile reset --profile ID --local-only
   matrica-agent profile create --name NAME [--control URL] [--gateway URL] [--resources FILE] [--auto-connect]
   matrica-agent profile update --profile ID [--control URL] [--gateway URL] [--resources FILE] [--auto-connect=true|false]
   matrica-agent profile delete --profile ID --local-only
@@ -158,4 +186,42 @@ func cliSetting(fs *flag.FlagSet, flagName, envDefault, saved string) string {
 		}
 	})
 	return saved
+}
+
+// Only explicitly selected, non-secret metadata may cross the app process boundary.
+type profileView struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Dir        string `json:"dir"`
+	Control    string `json:"control"`
+	Gateway    string `json:"gateway"`
+	Auto       bool   `json:"auto"`
+	Legacy     bool   `json:"legacy"`
+	Credential string `json:"credential"`
+	Node       string `json:"node"`
+	Expiry     string `json:"expiry"`
+}
+
+func printProfiles(profiles []profile.Profile, out, stderr io.Writer, now time.Time) int {
+	rows := make([]profileView, 0, len(profiles))
+	for _, p := range profiles {
+		row := profileView{ID: p.ID, Name: p.Name, Dir: p.Store.Dir, Control: p.Control, Gateway: p.Gateway, Auto: p.AutoConnect, Legacy: p.Migrated, Credential: "MISSING"}
+		record, err := p.Store.Load()
+		switch {
+		case err == nil:
+			row.Node = record.NodeID
+			row.Expiry = record.ExpiresAt.UTC().Format(time.RFC3339)
+			row.Credential = "EXPIRED"
+			if record.ExpiresAt.After(now) {
+				row.Credential = "PRESENT"
+			}
+		case !errors.Is(err, credstore.ErrNotFound):
+			row.Credential = "UNREADABLE"
+		}
+		rows = append(rows, row)
+	}
+	if err := json.NewEncoder(out).Encode(map[string]any{"version": 1, "profiles": rows}); err != nil {
+		return fail(stderr, err)
+	}
+	return 0
 }

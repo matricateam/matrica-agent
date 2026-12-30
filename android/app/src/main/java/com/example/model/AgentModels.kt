@@ -12,6 +12,7 @@ enum class AgentOperation {
 enum class CredentialState {
     PRESENT,
     EXPIRED,
+    UNREADABLE,
     MISSING
 }
 

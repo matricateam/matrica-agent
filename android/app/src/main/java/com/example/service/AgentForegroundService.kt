@@ -33,6 +33,8 @@ import kotlinx.coroutines.launch
  */
 class AgentForegroundService : Service() {
 
+    private var tunnelGeneration = 0L
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var processManager: AgentProcessManager
     private lateinit var resourcesRepository: ResourcesRepository
@@ -50,8 +52,19 @@ class AgentForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
+                // Service commands are serialized on Main. A duplicate must not
+                // run the failed-start cleanup for an existing tunnel.
+                if (ownsTunnel(processManager.state.value.operation)) return START_NOT_STICKY
                 val gatewayUrl = intent.getStringExtra(EXTRA_GATEWAY_URL).orEmpty()
-                handleStart(gatewayUrl)
+                if (intent.getStringExtra(EXTRA_PROFILE) == processManager.selectedId &&
+                    processManager.selectedId.isNotEmpty()) {
+                    handleStart(gatewayUrl)
+                } else {
+                    // Even a stale request arrived through startForegroundService.
+                    startAsForeground(buildNotification(AgentOperation.STOPPING, null))
+                    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                    stopSelf(startId)
+                }
             }
             ACTION_STOP -> {
                 handleStop()
@@ -86,12 +99,14 @@ class AgentForegroundService : Service() {
         startAsForeground(initialNotification)
         acquireWakeLock()
 
+        val generation = ++tunnelGeneration
         val resourcesFile = resourcesRepository.getResourcesFileIfNonEmpty()
         val started = processManager.startTunnel(
             gatewayUrl = gatewayUrl,
             resourcesFile = resourcesFile,
             onProcessStopped = {
                 serviceScope.launch {
+                    if (generation != tunnelGeneration) return@launch
                     releaseWakeLock()
                     ServiceCompat.stopForeground(
                         this@AgentForegroundService,
@@ -241,16 +256,18 @@ class AgentForegroundService : Service() {
     companion object {
         const val ACTION_START = "com.example.action.START_TUNNEL"
         const val ACTION_STOP = "com.example.action.STOP_TUNNEL"
+        private const val EXTRA_PROFILE = "profile_id"
         const val EXTRA_GATEWAY_URL = "extra_gateway_url"
 
         private const val CHANNEL_ID = "matrica_agent_tunnel_channel"
         private const val NOTIFICATION_ID = 1001
         private const val WAKELOCK_TAG = "MatricaAgent::TunnelWakeLock"
 
-        fun startTunnel(context: Context, gatewayUrl: String) {
+        fun startTunnel(context: Context, gatewayUrl: String, profileId: String) {
             val intent = Intent(context, AgentForegroundService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_GATEWAY_URL, gatewayUrl)
+                putExtra(EXTRA_PROFILE, profileId)
             }
             ContextCompat.startForegroundService(context, intent)
         }
@@ -263,3 +280,6 @@ class AgentForegroundService : Service() {
         }
     }
 }
+
+internal fun ownsTunnel(operation: AgentOperation): Boolean =
+    operation == AgentOperation.RUNNING || operation == AgentOperation.STOPPING

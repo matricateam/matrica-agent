@@ -414,12 +414,15 @@ private fun TabContentHost(
             .verticalScroll(scrollState),
         contentAlignment = Alignment.TopCenter
     ) {
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .widthIn(max = 760.dp)
                 .padding(contentPadding)
         ) {
+            ProfilePicker(uiState, viewModel)
+            if (uiState.loadingProfiles || uiState.selectedId.isEmpty()) return@Column
+            androidx.compose.runtime.key(uiState.selectedId) {
             when (uiState.selectedTab) {
                 AppTab.STATUS -> DeviceStatusScreen(
                     uiState = uiState,
@@ -462,6 +465,7 @@ private fun TabContentHost(
                     onClearLogs = viewModel::clearLogs,
                     onCopiedPairingCode = viewModel::notifyCopied
                 )
+            }
             }
         }
     }

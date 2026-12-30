@@ -29,16 +29,12 @@ class SettingsRepository private constructor(context: Context) {
         prefs[KEY_CONTROL_URL].orEmpty()
     }
 
-    suspend fun saveGatewayUrl(url: String) {
-        dataStore.edit { prefs ->
-            prefs[KEY_GATEWAY_URL] = url.trim()
-        }
-    }
+    // null means migration has not committed. An empty ID is an explicit deselection.
+    private val selection = stringPreferencesKey("selected_profile_v1")
+    val selected = dataStore.data.map { it[selection] }
 
-    suspend fun saveControlUrl(url: String) {
-        dataStore.edit { prefs ->
-            prefs[KEY_CONTROL_URL] = url.trim()
-        }
+    suspend fun select(id: String) {
+        dataStore.edit { it[selection] = id }
     }
 
     companion object {

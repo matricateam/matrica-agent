@@ -46,7 +46,7 @@ func agentVersion() string {
 const usage = `استفاده:
   matrica-agent enroll [--approval headless|manual] [--hostname NAME] [--control URL] [--config-dir DIR] [--profile ID]
   matrica-agent recover [--node NODE_ID] [--control URL] [--config-dir DIR] [--profile ID]
-  matrica-agent status [--config-dir DIR] [--profile ID]
+  matrica-agent status [--json] [--config-dir DIR] [--profile ID]
   matrica-agent run [--gateway URL] [--resources FILE] [--config-dir DIR] [--profile ID]
   matrica-agent version
 ` + profileUsage + `  matrica-agent gui [--config-dir DIR] [--profile ID] [--control URL] [--gateway URL] [--resources FILE]
@@ -99,6 +99,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	fs.SetOutput(stderr)
 	controlURL := fs.String("control", os.Getenv("MATRICA_CONTROL_URL"), "نشانی Control Plane")
 	configDir := fs.String("config-dir", "", "پوشهٔ نگه‌داری اعتبار")
+	machine := fs.Bool("json", false, "خروجی ساخت‌یافتهٔ وضعیت")
 	profileID := fs.String("profile", "", "شناسهٔ محلی پروفایل")
 	approval := fs.String("approval", "", "ثبت با تأیید پلتفرم: headless یا manual")
 	node := fs.String("node", "", "شناسهٔ Node برای بازیابی وقتی اعتباری ذخیره نشده است")
@@ -120,6 +121,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	store := p.Store
 	if cmd == "status" {
+		if *machine {
+			return printProfiles([]profile.Profile{p}, stdout, stderr, now())
+		}
 		return status(store, stdout, stderr, now())
 	}
 	*controlURL = cliSetting(fs, "control", *controlURL, p.Control)

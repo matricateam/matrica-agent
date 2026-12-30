@@ -184,7 +184,10 @@ fun EnrollRecoverScreen(
                     )
 
                     Text(
-                        text = stringResource(R.string.pairing_code_waiting),
+                        text = stringResource(
+                            if (pairingCode.isNullOrBlank()) R.string.pairing_code_fetching
+                            else R.string.pairing_code_waiting
+                        ),
                         style = MaterialTheme.typography.bodySmall,
                         color = StatusRunningFg,
                         textAlign = TextAlign.Center

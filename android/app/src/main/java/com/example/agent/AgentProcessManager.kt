@@ -20,13 +20,11 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
-import java.time.Instant
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -56,8 +54,17 @@ class AgentProcessManager private constructor(context: Context) {
     val binaryFile: File
         get() = File(appContext.applicationInfo.nativeLibraryDir, BINARY_NAME)
 
-    private val credentialFile: File
-        get() = File(configDir, CREDENTIAL_FILE_NAME)
+    val catalog = ProfileCatalog(configDir, ::startProcess)
+    val profileLock = Mutex()
+    val firstLaunch = java.util.concurrent.atomic.AtomicBoolean(true)
+    @Volatile var selectedId: String = ""
+        private set
+
+    fun select(profile: ConnectionProfile?) {
+        check(state.value.operation == AgentOperation.IDLE && activeTunnelProcess == null)
+        selectedId = profile?.id.orEmpty()
+        _state.value = AgentRuntimeState(status = profile?.status ?: DeviceStatus())
+    }
 
     private val _state = MutableStateFlow(
         AgentRuntimeState(
@@ -80,116 +87,27 @@ class AgentProcessManager private constructor(context: Context) {
 
     private var tunnelMonitorJob: Job? = null
 
-    private val pairingCodeRegex = Regex("""\b([A-Z0-9]{4}-[A-Z0-9]{4})\b""")
-    private val nodeIdLineRegex = Regex("""(?i)(?:node[_\s-]*id|node)\s*[:=]\s*([A-Za-z0-9._-]+)""")
-    private val expiresLineRegex = Regex("""(?i)(?:expires(?:_at|\s+at)?|expiry)\s*[:=]\s*([0-9T:Z.+ -]+)""")
-
     fun isBinaryAvailable(): Boolean {
         val file = binaryFile
         return file.exists() && file.canExecute()
     }
 
-    fun hasLocalCredential(): Boolean = credentialFile.exists() && credentialFile.length() > 0L
+    private fun hasLocalCredential() = state.value.status.credentialState != CredentialState.MISSING
 
     fun clearLogs() {
         _state.update { it.copy(logs = emptyList()) }
     }
 
-    /**
-     * Runs `status --config-dir <DIR>` when the native binary is present, and combines it with
-     * non-secret metadata from local `credential.json`.
-     */
-    suspend fun refreshStatus(preserveMessage: Boolean = false): DeviceStatus = withContext(Dispatchers.IO) {
-        ensurePrivateDir(configDir)
-        val binaryReady = isBinaryAvailable()
-        val localMeta = inspectLocalCredentialFile()
-
-        if (!binaryReady) {
-            val status = DeviceStatus(
-                credentialState = localMeta.credentialState,
-                nodeId = localMeta.nodeId,
-                expiresAt = localMeta.expiresAt,
-                configDirPath = configDir.absolutePath,
-                binaryAvailable = false
-            )
-            _state.update { current ->
-                current.copy(
-                    status = status,
-                    statusMessage = current.statusMessage.ifBlank {
-                        "فایل اجرایی بومی libmatrica_agent.so در بسته یافت نشد."
-                    }
-                )
+    suspend fun refreshStatus(preserveMessage: Boolean = false) {
+        val id = selectedId
+        if (id.isEmpty()) return
+        val status = runCatching { catalog.status(id) }.getOrNull()
+        _state.update {
+            when {
+                selectedId != id -> it
+                status == null -> it.copy(statusMessage = "خواندن وضعیت پروفایل ممکن نشد.")
+                else -> it.copy(status = status, statusMessage = if (preserveMessage) it.statusMessage else "")
             }
-            return@withContext status
-        }
-
-        try {
-            val process = startProcess(listOf("status", "--config-dir", configDir.absolutePath))
-            // Close stdin immediately since `status` needs no input.
-            runCatching { process.outputStream.close() }
-
-            val outputLines = mutableListOf<String>()
-            val stdoutJob = launch {
-                readStream(process.inputStream, LogStream.STDOUT) { sanitized ->
-                    synchronized(outputLines) { outputLines.add(sanitized) }
-                }
-            }
-            val stderrJob = launch {
-                readStream(process.errorStream, LogStream.STDERR) { sanitized ->
-                    synchronized(outputLines) { outputLines.add(sanitized) }
-                }
-            }
-
-            val finished = process.waitFor(STATUS_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            if (!finished) {
-                process.destroyForcibly()
-                appendLog(LogStream.SYSTEM, "مهلت اجرای فرمان status به پایان رسید.")
-            }
-            stdoutJob.join()
-            stderrJob.join()
-
-            val exitCode = if (finished) process.exitValue() else -1
-            val combined = outputLines.joinToString("\n").trim()
-            val parsedNode = extractNodeId(combined) ?: localMeta.nodeId
-            val parsedExpiry = extractExpiry(combined) ?: localMeta.expiresAt
-            val credState = determineCredentialState(
-                combinedOutput = combined,
-                exitCode = exitCode,
-                localMeta = localMeta
-            )
-
-            val updatedStatus = DeviceStatus(
-                credentialState = credState,
-                nodeId = parsedNode,
-                expiresAt = parsedExpiry,
-                configDirPath = configDir.absolutePath,
-                binaryAvailable = true
-            )
-            _state.update { current ->
-                current.copy(
-                    status = updatedStatus,
-                    statusMessage = if (preserveMessage && current.statusMessage.isNotBlank()) {
-                        current.statusMessage
-                    } else {
-                        combined.ifBlank {
-                            if (exitCode == 0) "وضعیت دستگاه به‌روزرسانی شد." else "خروجی status با کد $exitCode پایان یافت."
-                        }
-                    }
-                )
-            }
-            updatedStatus
-        } catch (e: Exception) {
-            val fallback = DeviceStatus(
-                credentialState = localMeta.credentialState,
-                nodeId = localMeta.nodeId,
-                expiresAt = localMeta.expiresAt,
-                configDirPath = configDir.absolutePath,
-                binaryAvailable = binaryReady
-            )
-            val errMsg = sanitizer.sanitize("خطا در اجرای status: ${e.message ?: "نامشخص"}")
-            appendLog(LogStream.SYSTEM, errMsg)
-            _state.update { it.copy(status = fallback, statusMessage = errMsg) }
-            fallback
         }
     }
 
@@ -352,18 +270,15 @@ class AgentProcessManager private constructor(context: Context) {
 
             val captured = mutableListOf<String>()
             val outJob = launch {
-                readStream(process.inputStream, LogStream.STDOUT) { line ->
-                    synchronized(captured) { captured.add(line) }
-                    val codeMatch = pairingCodeRegex.find(line)
-                    if (codeMatch != null) {
-                        val code = codeMatch.groupValues[1]
-                        _state.update { current ->
-                            current.copy(
-                                activePairingCode = code,
-                                statusMessage = "کد تطبیق $code را در داشبورد تأیید کنید…"
-                            )
-                        }
+                readStream(process.inputStream, LogStream.STDOUT, onPairingCode = { code ->
+                    _state.update { current ->
+                        current.copy(
+                            activePairingCode = code,
+                            statusMessage = "منتظر تأیید دستگاه در داشبورد…"
+                        )
                     }
+                }) { line ->
+                    synchronized(captured) { captured.add(line) }
                 }
             }
             val errJob = launch {
@@ -372,12 +287,17 @@ class AgentProcessManager private constructor(context: Context) {
                 }
             }
 
+            // Allow the server's ten-minute pairing window plus startup and claim time.
+            val finished = process.waitFor(11, TimeUnit.MINUTES)
+            if (!finished) process.destroyForcibly()
             val exitCode = process.waitFor()
             outJob.join()
             errJob.join()
 
             val summary = captured.lastOrNull().orEmpty()
-            val message = if (exitCode == 0) {
+            val message = if (!finished) {
+                "مهلت ثبت پایان یافت. دوباره درخواست کد بدهید."
+            } else if (exitCode == 0) {
                 summary.ifBlank { "ثبت دستگاه با کد تطبیق با موفقیت تکمیل شد." }
             } else {
                 summary.ifBlank { "ثبت Headless متوقف شد یا ناموفق بود (کد خروج: $exitCode)." }
@@ -393,7 +313,7 @@ class AgentProcessManager private constructor(context: Context) {
             }
             refreshStatus(preserveMessage = true)
 
-            if (exitCode == 0) Result.success(message) else Result.failure(IllegalStateException(message))
+            if (finished && exitCode == 0) Result.success(message) else Result.failure(IllegalStateException(message))
         } catch (e: Exception) {
             val errMsg = sanitizer.sanitize("خطا در ثبت Headless: ${e.message ?: "نامشخص"}")
             appendLog(LogStream.SYSTEM, errMsg)
@@ -731,7 +651,7 @@ class AgentProcessManager private constructor(context: Context) {
     }
 
     /**
-     * Safely deletes `<DIR>/credential.json` strictly when the agent is stopped.
+     * Resets only the selected profile through the Go catalog strictly when the agent is stopped.
      */
     suspend fun resetLocalCredential(): Result<String> = withContext(Dispatchers.IO) {
         if (!operationMutex.tryLock()) {
@@ -743,12 +663,10 @@ class AgentProcessManager private constructor(context: Context) {
                     IllegalStateException("پاک کردن اعتبار محلی فقط هنگام توقف کامل Agent مجاز است.")
                 )
             }
-            val file = credentialFile
-            val deleted = !file.exists() || file.delete()
-            if (!deleted) {
-                val msg = "حذف فایل اعتبار محلی ناموفق بود."
-                _state.update { it.copy(statusMessage = msg) }
-                return@withContext Result.failure(IllegalStateException(msg))
+            try {
+                catalog.reset(selectedId)
+            } catch (e: Exception) {
+                return@withContext Result.failure(e)
             }
             val msg = "اعتبار محلی (credential.json) با موفقیت پاک شد."
             appendLog(LogStream.SYSTEM, msg)
@@ -774,6 +692,11 @@ class AgentProcessManager private constructor(context: Context) {
     private fun startProcess(subcommandArgs: List<String>): Process {
         val command = mutableListOf(binaryFile.absolutePath)
         command.addAll(subcommandArgs)
+        if (subcommandArgs.first() in setOf("enroll", "recover", "run-app")) {
+            val id = selectedId
+            check(id.isNotEmpty())
+            command.addAll(listOf("--profile", id))
+        }
         val pb = ProcessBuilder(command)
         pb.directory(configDir)
         val env = pb.environment()
@@ -792,13 +715,14 @@ class AgentProcessManager private constructor(context: Context) {
     private fun readStream(
         stream: java.io.InputStream,
         logStream: LogStream,
+        onPairingCode: ((String) -> Unit)? = null,
         onLine: (String) -> Unit
     ) {
         try {
             BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8)).use { reader ->
                 var rawLine: String?
                 while (reader.readLine().also { rawLine = it } != null) {
-                    val sanitized = sanitizer.sanitize(rawLine!!)
+                    val sanitized = sanitizer.processOutput(rawLine!!, onPairingCode) ?: continue
                     if (sanitized.isNotBlank()) {
                         appendLog(logStream, sanitized)
                         onLine(sanitized)
@@ -826,60 +750,6 @@ class AgentProcessManager private constructor(context: Context) {
         }
     }
 
-    private data class LocalCredentialMeta(
-        val credentialState: CredentialState,
-        val nodeId: String?,
-        val expiresAt: String?
-    )
-
-    private fun inspectLocalCredentialFile(): LocalCredentialMeta {
-        val file = credentialFile
-        if (!file.exists() || file.length() == 0L) {
-            return LocalCredentialMeta(CredentialState.MISSING, null, null)
-        }
-        return try {
-            val json = JSONObject(file.readText(StandardCharsets.UTF_8))
-            val nodeId = json.optString("node_id").ifBlank { json.optString("nodeId") }.ifBlank { null }
-            val expiresAt = json.optString("expires_at").ifBlank { json.optString("expiresAt") }.ifBlank { null }
-            val isExpired = expiresAt?.let { raw ->
-                runCatching { Instant.parse(raw).isBefore(Instant.now()) }.getOrDefault(false)
-            } ?: false
-
-            LocalCredentialMeta(
-                credentialState = if (isExpired) CredentialState.EXPIRED else CredentialState.PRESENT,
-                nodeId = nodeId,
-                expiresAt = expiresAt
-            )
-        } catch (_: Exception) {
-            // File exists even if schema differs from standard JSON fields
-            LocalCredentialMeta(CredentialState.PRESENT, null, null)
-        }
-    }
-
-    private fun extractNodeId(output: String): String? {
-        return nodeIdLineRegex.find(output)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
-    }
-
-    private fun extractExpiry(output: String): String? {
-        return expiresLineRegex.find(output)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
-    }
-
-    private fun determineCredentialState(
-        combinedOutput: String,
-        exitCode: Int,
-        localMeta: LocalCredentialMeta
-    ): CredentialState {
-        val lower = combinedOutput.lowercase(Locale.US)
-        return when {
-            !hasLocalCredential() -> CredentialState.MISSING
-            lower.contains("expired") || combinedOutput.contains("منقضی") -> CredentialState.EXPIRED
-            lower.contains("missing") || lower.contains("not enrolled") || combinedOutput.contains("ثبت نشده") ->
-                CredentialState.MISSING
-            exitCode == 0 -> localMeta.credentialState
-            else -> localMeta.credentialState
-        }
-    }
-
     private fun ensurePrivateDir(dir: File) {
         if (!dir.exists()) {
             dir.mkdirs()
@@ -897,9 +767,7 @@ class AgentProcessManager private constructor(context: Context) {
     companion object {
         const val CONFIG_DIR_NAME = "matrica-agent"
         const val BINARY_NAME = "libmatrica_agent.so"
-        const val CREDENTIAL_FILE_NAME = "credential.json"
         private const val MAX_LOG_ENTRIES = 300
-        private const val STATUS_TIMEOUT_SECONDS = 15L
         private const val ENROLL_TIMEOUT_SECONDS = 90L
         private const val STOP_GRACE_SECONDS = 5L
 

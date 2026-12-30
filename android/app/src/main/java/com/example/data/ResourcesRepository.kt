@@ -25,19 +25,26 @@ import java.nio.charset.StandardCharsets
  */
 class ResourcesRepository private constructor(context: Context) {
 
-    private val configDir: File = File(
-        context.applicationContext.filesDir,
-        AgentProcessManager.CONFIG_DIR_NAME
-    )
+    private val root = File(context.applicationContext.filesDir, AgentProcessManager.CONFIG_DIR_NAME)
+    @Volatile private var configDir: File? = null
 
-    val resourcesFile: File
-        get() = File(configDir, RESOURCES_FILE_NAME)
+    suspend fun select(directory: File?) {
+        configDir = null
+        _resources.value = emptyList()
+        if (directory == null) return
+        require(directory == root || directory.parentFile == File(root, "profiles"))
+        configDir = directory
+        loadResources()
+    }
+
+    private val resourcesFile: File?
+        get() = configDir?.let { File(it, RESOURCES_FILE_NAME) }
 
     private val _resources = MutableStateFlow<List<LocalResource>>(emptyList())
     val resources: StateFlow<List<LocalResource>> = _resources.asStateFlow()
 
     suspend fun loadResources(): List<LocalResource> = withContext(Dispatchers.IO) {
-        val file = resourcesFile
+        val file = resourcesFile ?: return@withContext emptyList()
         if (!file.exists() || file.length() == 0L) {
             _resources.value = emptyList()
             return@withContext emptyList()
@@ -105,12 +112,13 @@ class ResourcesRepository private constructor(context: Context) {
      * allowing `matrica-agent run` to omit `--resources` when empty.
      */
     fun getResourcesFileIfNonEmpty(): File? {
-        val file = resourcesFile
+        val file = resourcesFile ?: return null
         return if (_resources.value.isNotEmpty() && file.exists()) file else null
     }
 
     private fun persistList(items: List<LocalResource>): Result<List<LocalResource>> {
         return runCatching {
+            val configDir = checkNotNull(this@ResourcesRepository.configDir) { "ابتدا یک پروفایل انتخاب کنید." }
             if (!configDir.exists()) {
                 configDir.mkdirs()
                 configDir.setReadable(false, false)
@@ -140,7 +148,7 @@ class ResourcesRepository private constructor(context: Context) {
             tmpFile.setReadable(true, true)
             tmpFile.setWritable(true, true)
 
-            val target = resourcesFile
+            val target = File(configDir, RESOURCES_FILE_NAME)
             if (!tmpFile.renameTo(target)) {
                 target.writeText(jsonText, StandardCharsets.UTF_8)
                 target.setReadable(false, false)

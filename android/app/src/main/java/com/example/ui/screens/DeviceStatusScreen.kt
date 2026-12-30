@@ -139,6 +139,11 @@ fun DeviceStatusScreen(
                     StatusErrorFg,
                     Icons.Filled.ErrorOutline
                 )
+                CredentialState.UNREADABLE -> Triple(
+                    stringResource(R.string.credential_unreadable),
+                    StatusErrorFg,
+                    Icons.Filled.ErrorOutline
+                )
                 CredentialState.MISSING -> Triple(
                     stringResource(R.string.credential_missing),
                     MatricaTextSecondary,
