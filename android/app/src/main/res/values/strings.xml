@@ -89,6 +89,7 @@
     <string name="action_reset_credential">پاک کردن اعتبار محلی (ثبت جدید)</string>
     <string name="enrolled_notice">این دستگاه ثبت شده است. برای اعتبار تازه از «بازیابی»، یا پس از حذف در پنل از «پاک کردن اعتبار محلی» استفاده کنید.</string>
     <string name="pairing_code_title">کد تطبیق دستگاه (Headless)</string>
+    <string name="pairing_code_fetching">در حال دریافت کد تطبیق…</string>
     <string name="pairing_code_waiting">این کد را در داشبورد تأیید کنید. Agent منتظر تأیید است…</string>
     <string name="action_cancel_headless">لغو انتظار</string>
     <string name="error_invalid_control_url">نشانی Control Plane باید HTTPS باشد (فقط localhost/127.0.0.1 با HTTP مجاز است).</string>

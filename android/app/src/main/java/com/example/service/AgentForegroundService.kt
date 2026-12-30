@@ -33,6 +33,8 @@ import kotlinx.coroutines.launch
  */
 class AgentForegroundService : Service() {
 
+    private var tunnelGeneration = 0L
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var processManager: AgentProcessManager
     private lateinit var resourcesRepository: ResourcesRepository
@@ -50,12 +52,15 @@ class AgentForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
+                // Service commands are serialized on Main. A duplicate must not
+                // run the failed-start cleanup for an existing tunnel.
+                if (ownsTunnel(processManager.state.value.operation)) return START_NOT_STICKY
                 val gatewayUrl = intent.getStringExtra(EXTRA_GATEWAY_URL).orEmpty()
                 if (intent.getStringExtra(EXTRA_PROFILE) == processManager.selectedId &&
                     processManager.selectedId.isNotEmpty()) {
                     handleStart(gatewayUrl)
-                } else if (processManager.state.value.operation == AgentOperation.IDLE) {
-                    stopSelf()
+                } else {
+                    stopSelf(startId)
                 }
             }
             ACTION_STOP -> {
@@ -91,12 +96,14 @@ class AgentForegroundService : Service() {
         startAsForeground(initialNotification)
         acquireWakeLock()
 
+        val generation = ++tunnelGeneration
         val resourcesFile = resourcesRepository.getResourcesFileIfNonEmpty()
         val started = processManager.startTunnel(
             gatewayUrl = gatewayUrl,
             resourcesFile = resourcesFile,
             onProcessStopped = {
                 serviceScope.launch {
+                    if (generation != tunnelGeneration) return@launch
                     releaseWakeLock()
                     ServiceCompat.stopForeground(
                         this@AgentForegroundService,
@@ -270,3 +277,6 @@ class AgentForegroundService : Service() {
         }
     }
 }
+
+internal fun ownsTunnel(operation: AgentOperation): Boolean =
+    operation == AgentOperation.RUNNING || operation == AgentOperation.STOPPING

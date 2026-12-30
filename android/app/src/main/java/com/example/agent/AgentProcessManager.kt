@@ -87,7 +87,6 @@ class AgentProcessManager private constructor(context: Context) {
 
     private var tunnelMonitorJob: Job? = null
 
-    private val pairingCodeRegex = Regex("""\b([A-Z0-9]{4}-[A-Z0-9]{4})\b""")
     fun isBinaryAvailable(): Boolean {
         val file = binaryFile
         return file.exists() && file.canExecute()
@@ -271,18 +270,15 @@ class AgentProcessManager private constructor(context: Context) {
 
             val captured = mutableListOf<String>()
             val outJob = launch {
-                readStream(process.inputStream, LogStream.STDOUT) { line ->
-                    synchronized(captured) { captured.add(line) }
-                    val codeMatch = pairingCodeRegex.find(line)
-                    if (codeMatch != null) {
-                        val code = codeMatch.groupValues[1]
-                        _state.update { current ->
-                            current.copy(
-                                activePairingCode = code,
-                                statusMessage = "کد تطبیق $code را در داشبورد تأیید کنید…"
-                            )
-                        }
+                readStream(process.inputStream, LogStream.STDOUT, onPairingCode = { code ->
+                    _state.update { current ->
+                        current.copy(
+                            activePairingCode = code,
+                            statusMessage = "منتظر تأیید دستگاه در داشبورد…"
+                        )
                     }
+                }) { line ->
+                    synchronized(captured) { captured.add(line) }
                 }
             }
             val errJob = launch {
@@ -291,12 +287,17 @@ class AgentProcessManager private constructor(context: Context) {
                 }
             }
 
+            // Allow the server's ten-minute pairing window plus startup and claim time.
+            val finished = process.waitFor(11, TimeUnit.MINUTES)
+            if (!finished) process.destroyForcibly()
             val exitCode = process.waitFor()
             outJob.join()
             errJob.join()
 
             val summary = captured.lastOrNull().orEmpty()
-            val message = if (exitCode == 0) {
+            val message = if (!finished) {
+                "مهلت ثبت پایان یافت. دوباره درخواست کد بدهید."
+            } else if (exitCode == 0) {
                 summary.ifBlank { "ثبت دستگاه با کد تطبیق با موفقیت تکمیل شد." }
             } else {
                 summary.ifBlank { "ثبت Headless متوقف شد یا ناموفق بود (کد خروج: $exitCode)." }
@@ -312,7 +313,7 @@ class AgentProcessManager private constructor(context: Context) {
             }
             refreshStatus(preserveMessage = true)
 
-            if (exitCode == 0) Result.success(message) else Result.failure(IllegalStateException(message))
+            if (finished && exitCode == 0) Result.success(message) else Result.failure(IllegalStateException(message))
         } catch (e: Exception) {
             val errMsg = sanitizer.sanitize("خطا در ثبت Headless: ${e.message ?: "نامشخص"}")
             appendLog(LogStream.SYSTEM, errMsg)
@@ -714,13 +715,14 @@ class AgentProcessManager private constructor(context: Context) {
     private fun readStream(
         stream: java.io.InputStream,
         logStream: LogStream,
+        onPairingCode: ((String) -> Unit)? = null,
         onLine: (String) -> Unit
     ) {
         try {
             BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8)).use { reader ->
                 var rawLine: String?
                 while (reader.readLine().also { rawLine = it } != null) {
-                    val sanitized = sanitizer.sanitize(rawLine!!)
+                    val sanitized = sanitizer.processOutput(rawLine!!, onPairingCode) ?: continue
                     if (sanitized.isNotBlank()) {
                         appendLog(logStream, sanitized)
                         onLine(sanitized)
