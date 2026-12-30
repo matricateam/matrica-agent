@@ -266,3 +266,34 @@ func TestLocalTargetNormalizationSortingAndActiveView(t *testing.T) {
 		t.Fatalf("expected only res_b pending, got %+v", got)
 	}
 }
+
+func TestOptionalLocalHealthPath(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.Method != "GET" || r.RequestURI != "/" {
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	for _, path := range []string{"", "  "} {
+		addr, normalized := normalizeLocalTarget(server.URL, path)
+		if normalized != "" {
+			t.Fatal("manual test must not enable periodic probes")
+		}
+		if err := testTarget(context.Background(), "http", addr, normalized); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{"relative", "//invalid.example"} {
+		if testTarget(context.Background(), "http", server.URL, path) == nil {
+			t.Errorf("accepted %q", path)
+		}
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("got %d requests, want 2", got)
+	}
+	if testTarget(context.Background(), "http", server.URL, "/missing") == nil {
+		t.Fatal("accepted 404")
+	}
+}
