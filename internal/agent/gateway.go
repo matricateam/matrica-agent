@@ -70,9 +70,16 @@ func runWithGatewayConfig(ctx context.Context, gateway string, credential Device
 	}
 	defer stop()
 	if runCtx.Err() != nil {
-		return context.Cause(runCtx)
+		cause := context.Cause(runCtx)
+		if errors.Is(cause, expired) {
+			cfg.Status.SetTerminal(PhaseCredentialExpired, "credential_expired", "اعتبار دستگاه منقضی شده است")
+		} else if errors.Is(ctx.Err(), context.Canceled) {
+			cfg.Status.SetStopped(true)
+		}
+		return cause
 	}
 	if !credential.Session.CanAttempt(time.Now()) {
+		cfg.Status.SetTerminal(PhaseCredentialExpired, "credential_expired", "اعتبار دستگاه منقضی شده است")
 		return expired
 	}
 
@@ -146,40 +153,75 @@ func runWithGatewayConfig(ctx context.Context, gateway string, credential Device
 		loopCtx = tel.ctx
 	}
 	delay := time.Second
+	retryAttempt := 0
 	for loopCtx.Err() == nil && credential.Session.CanAttempt(time.Now()) {
 		start := time.Now()
-		retryAfter, err := rt.connect(loopCtx, origin.String(), client, headers, credential.Session)
+		res, err := rt.connect(loopCtx, origin.String(), client, headers, credential.Session)
 		noResponse := errors.Is(err, errGatewayUnreachable)
 		if err != nil && !noResponse {
 			if errors.Is(err, errCredentialRejected) {
 				credential.Session.Reject()
 				tel.stop(errCredentialRejected)
+				rt.status.SetTerminal(PhaseCredentialRevoked, "credential_revoked", "اعتبار دستگاه توسط درگاه رد شد")
 			} else if errors.Is(err, ErrNodeAccessDenied) {
 				credential.Session.Reject()
 				tel.stop(ErrNodeAccessDenied)
+				rt.status.SetTerminal(PhaseCredentialRevoked, "access_denied", "دسترسی این دستگاه توسط درگاه رد شد")
 			} else {
 				var notice *TunnelClose
-				if errors.As(err, &notice) && !notice.Retryable && isDefinitiveCredentialReason(notice.Reason) {
-					credential.Session.Reject()
-					if isAccessDeniedReason(notice.Reason) {
-						tel.stop(ErrNodeAccessDenied)
-					} else {
-						tel.stop(errCredentialRejected)
+				if errors.As(err, &notice) {
+					if !notice.Retryable && isDefinitiveCredentialReason(notice.Reason) {
+						credential.Session.Reject()
+						if isAccessDeniedReason(notice.Reason) {
+							tel.stop(ErrNodeAccessDenied)
+						} else {
+							tel.stop(errCredentialRejected)
+						}
 					}
+					if notice.Reason == "credential_expired" {
+						rt.status.SetTerminal(PhaseCredentialExpired, notice.Reason, "اعتبار دستگاه منقضی شده است")
+					} else if isDefinitiveCredentialReason(notice.Reason) {
+						rt.status.SetTerminal(PhaseCredentialRevoked, notice.Reason, describeCloseReason(notice.Reason))
+					} else {
+						rt.status.SetTerminal(PhaseError, notice.Reason, describeCloseReason(notice.Reason))
+					}
+				} else {
+					rt.status.SetTerminal(PhaseError, "gateway_error", err.Error())
 				}
 			}
 			return err
 		}
 		if cause := context.Cause(loopCtx); cause != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				rt.status.SetStopped(true)
+			} else if errors.Is(cause, expired) {
+				rt.status.SetTerminal(PhaseCredentialExpired, "credential_expired", "اعتبار دستگاه منقضی شده است")
+			} else if errors.Is(cause, errCredentialRejected) {
+				rt.status.SetTerminal(PhaseCredentialRevoked, "credential_revoked", "اعتبار دستگاه توسط درگاه رد شد")
+			} else if errors.Is(cause, ErrNodeAccessDenied) {
+				rt.status.SetTerminal(PhaseCredentialRevoked, "access_denied", "دسترسی این دستگاه توسط درگاه رد شد")
+			}
 			return cause
 		}
 		if !credential.Session.CanAttempt(time.Now()) {
+			rt.status.SetTerminal(PhaseCredentialExpired, "credential_expired", "اعتبار دستگاه منقضی شده است")
 			return expired
 		}
-		if time.Since(start) >= 30*time.Second {
+		if time.Since(start) >= 30*time.Second || res.wasConnected {
 			delay = time.Second
+			retryAttempt = 0
 		}
-		wait := reconnectWait(delay, retryAfter, noResponse)
+		retryAttempt++
+		wait := reconnectWait(delay, res.retryAfter, noResponse)
+		code, message := res.retryCode, res.retryMessage
+		if noResponse {
+			code = "gateway_unreachable"
+			message = "پاسخی از درگاه دریافت نشد"
+		} else if code == "" {
+			code = "tunnel_disconnected"
+			message = "اتصال تونل قطع شد"
+		}
+		rt.status.setRetrying(retryAttempt, wait, code, message)
 		timer := time.NewTimer(wait)
 		select {
 		case <-loopCtx.Done():
@@ -189,11 +231,22 @@ func runWithGatewayConfig(ctx context.Context, gateway string, credential Device
 		delay = min(2*delay, 30*time.Second)
 	}
 	if cause := context.Cause(loopCtx); cause != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			rt.status.SetStopped(true)
+		} else if errors.Is(cause, expired) {
+			rt.status.SetTerminal(PhaseCredentialExpired, "credential_expired", "اعتبار دستگاه منقضی شده است")
+		} else if errors.Is(cause, errCredentialRejected) {
+			rt.status.SetTerminal(PhaseCredentialRevoked, "credential_revoked", "اعتبار دستگاه توسط درگاه رد شد")
+		} else if errors.Is(cause, ErrNodeAccessDenied) {
+			rt.status.SetTerminal(PhaseCredentialRevoked, "access_denied", "دسترسی این دستگاه توسط درگاه رد شد")
+		}
 		return cause
 	}
 	if !credential.Session.CanAttempt(time.Now()) {
+		rt.status.SetTerminal(PhaseCredentialExpired, "credential_expired", "اعتبار دستگاه منقضی شده است")
 		return expired
 	}
+	rt.status.SetStopped(true)
 	return nil
 }
 
@@ -232,10 +285,39 @@ func setDeviceMetadataHeaders(headers http.Header, device DeviceMetadata) {
 	set(agentVersionHeader, device.AgentVersion)
 }
 
-func (rt *Runtime) connect(ctx context.Context, endpoint string, client *http.Client, headers http.Header, credSession *session.Credential) (time.Duration, error) {
-	if !credSession.CanAttempt(time.Now()) {
-		return 0, &TunnelClose{Reason: "credential_expired"}
+type connectResult struct {
+	retryAfter   time.Duration
+	retryCode    string
+	retryMessage string
+	wasConnected bool
+}
+
+func describeCloseReason(reason string) string {
+	switch reason {
+	case "credential_revoked":
+		return "اعتبار دستگاه لغو شده است"
+	case "credential_expired":
+		return "اعتبار دستگاه منقضی شده است"
+	case "credential_invalid":
+		return "اعتبار دستگاه معتبر نیست"
+	case "node_disabled":
+		return "این دستگاه در داشبورد غیرفعال است"
+	case "workspace_unbound":
+		return "این دستگاه به فضای کاری تخصیص ندارد"
+	case "session_replaced":
+		return "نشست جدید این دستگاه جایگزین نشست فعلی شد"
+	case "gateway_going_away":
+		return "درگاه در حال راه‌اندازی مجدد است"
+	default:
+		return reason
 	}
+}
+
+func (rt *Runtime) connect(ctx context.Context, endpoint string, client *http.Client, headers http.Header, credSession *session.Credential) (connectResult, error) {
+	if !credSession.CanAttempt(time.Now()) {
+		return connectResult{}, &TunnelClose{Reason: "credential_expired"}
+	}
+	rt.status.setConnecting()
 	handshake, cancel := context.WithTimeout(ctx, 5*time.Second)
 	socket, response, err := websocket.Dial(handshake, endpoint, &websocket.DialOptions{
 		HTTPClient: client, HTTPHeader: headers, Subprotocols: []string{tunnelSubprotocol},
@@ -243,7 +325,7 @@ func (rt *Runtime) connect(ctx context.Context, endpoint string, client *http.Cl
 	cancel()
 	if err != nil {
 		if response == nil {
-			return 0, errGatewayUnreachable
+			return connectResult{}, errGatewayUnreachable
 		}
 		if response.Body != nil {
 			defer response.Body.Close()
@@ -251,32 +333,36 @@ func (rt *Runtime) connect(ctx context.Context, endpoint string, client *http.Cl
 		switch response.StatusCode {
 		case http.StatusUnauthorized:
 			credSession.Reject()
-			return 0, errCredentialRejected
+			return connectResult{}, errCredentialRejected
 		case http.StatusForbidden:
 			credSession.Reject()
 			if reason := readForbiddenReason(response.Body); reason != "" {
-				return 0, &TunnelClose{Reason: reason}
+				return connectResult{}, &TunnelClose{Reason: reason}
 			}
-			return 0, ErrNodeAccessDenied
+			return connectResult{}, ErrNodeAccessDenied
 		case http.StatusUpgradeRequired:
-			return 0, errors.New("Gateway denied the tunnel")
+			return connectResult{}, errors.New("Gateway denied the tunnel")
 		case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+			code, msg := "gateway_unavailable", "درگاه موقتاً در دسترس نیست"
+			if response.StatusCode == http.StatusTooManyRequests {
+				code, msg = "gateway_rate_limited", "محدودیت نرخ درگاه"
+			}
 			retryAfter, ok := parseRetryAfter(response.Header.Get("Retry-After"), time.Now())
 			if !ok {
-				return 0, nil
+				return connectResult{retryCode: code, retryMessage: msg}, nil
 			}
-			return retryAfter, nil
+			return connectResult{retryAfter: retryAfter, retryCode: code, retryMessage: msg}, nil
 		default:
-			return 0, errors.New("Gateway did not accept the tunnel protocol")
+			return connectResult{}, errors.New("Gateway did not accept the tunnel protocol")
 		}
 	}
 	defer socket.CloseNow()
 	if socket.Subprotocol() != tunnelSubprotocol {
-		return 0, errors.New("Gateway did not negotiate the tunnel protocol")
+		return connectResult{}, errors.New("Gateway did not negotiate the tunnel protocol")
 	}
 	expires, err := time.Parse(time.RFC3339, response.Header.Get("X-Matrica-Session-Expires-At"))
 	if err != nil || !time.Now().Before(expires) {
-		return 0, errors.New("Gateway returned an invalid session expiration")
+		return connectResult{}, errors.New("Gateway returned an invalid session expiration")
 	}
 	sessionCtx, endSession := context.WithDeadline(ctx, expires)
 	defer endSession()
@@ -294,15 +380,16 @@ func (rt *Runtime) connect(ctx context.Context, endpoint string, client *http.Cl
 		closeCode:  closeCode,
 	}, conf)
 	if err != nil {
-		return 0, errors.New("could not initialize the tunnel multiplexer")
+		return connectResult{}, errors.New("could not initialize the tunnel multiplexer")
 	}
 	defer mux.Close()
 
+	tunnelID := response.Header.Get("X-Matrica-Tunnel-Id")
 	if rt.local != nil {
 		for _, line := range response.Header.Values(capabilitiesHeader) {
 			for _, capability := range strings.Split(line, ",") {
 				if strings.TrimSpace(capability) == "client-sync.v2" {
-					sessionCtx = context.WithValue(sessionCtx, syncTunnelKey{}, response.Header.Get("X-Matrica-Tunnel-Id"))
+					sessionCtx = context.WithValue(sessionCtx, syncTunnelKey{}, tunnelID)
 				}
 			}
 		}
@@ -311,13 +398,14 @@ func (rt *Runtime) connect(ctx context.Context, endpoint string, client *http.Cl
 	defer rt.readinessV2.Store(false)
 	rt.displayURLSupported.Store(displayURLNegotiated(response.Header))
 	defer rt.displayURLSupported.Store(false)
+	rt.status.setConnected(tunnelID, expires)
 	err = rt.Serve(sessionCtx, mux)
 	var notice *TunnelClose
 	if errors.As(err, &notice) {
 		if !notice.Retryable || notice.Reason != "gateway_going_away" {
-			return 0, notice
+			return connectResult{wasConnected: true}, notice
 		}
-		return 0, nil
+		return connectResult{wasConnected: true, retryCode: notice.Reason, retryMessage: describeCloseReason(notice.Reason)}, nil
 	}
 	code := websocket.CloseStatus(err)
 	if code == -1 {
@@ -325,13 +413,13 @@ func (rt *Runtime) connect(ctx context.Context, endpoint string, client *http.Cl
 	}
 	switch code {
 	case 4401:
-		return 0, &TunnelClose{Reason: "credential_revoked"}
+		return connectResult{wasConnected: true}, &TunnelClose{Reason: "credential_revoked"}
 	case 4402:
-		return 0, &TunnelClose{Reason: "credential_expired"}
+		return connectResult{wasConnected: true}, &TunnelClose{Reason: "credential_expired"}
 	case 4409:
-		return 0, &TunnelClose{Reason: "session_replaced"}
+		return connectResult{wasConnected: true}, &TunnelClose{Reason: "session_replaced"}
 	default:
-		return 0, nil
+		return connectResult{wasConnected: true, retryCode: "tunnel_disconnected", retryMessage: "اتصال تونل قطع شد"}, nil
 	}
 }
 

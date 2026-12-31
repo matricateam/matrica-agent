@@ -96,9 +96,45 @@ func runTunnel(ctx context.Context, args []string, stderr io.Writer, now func() 
 		fmt.Fprintln(stderr, "خواندن اعتبار ذخیره‌شده ممکن نشد.")
 		return 1
 	}
+	tracker, _ := ctx.Value(statusKey{}).(*agent.StatusTracker)
+	if tracker != nil {
+		// Detach any prior disk-persistence callback until we own the identity lock.
+		tracker.SetOnChange(nil)
+	}
+	unlockIdentity, err := acquireIdentityLock(catalog.Dir, p.Store.Dir, record.NodeID)
+	if err != nil {
+		if errors.Is(err, errIdentityBusy) {
+			// Do not overwrite runtime-status.json owned by the active lock holder.
+			if tracker != nil {
+				tracker.SetTerminal(agent.PhaseError, "identity_busy", errIdentityBusy.Error())
+			}
+			fmt.Fprintln(stderr, errIdentityBusy.Error())
+			return 1
+		}
+		fmt.Fprintln(stderr, "گرفتن قفل هویت دستگاه ممکن نشد.")
+		return 1
+	}
+	defer unlockIdentity()
+
+	if tracker == nil {
+		tracker = agent.NewStatusTracker(now, nil)
+	}
+	persistStatus := func(st agent.TunnelStatus) {
+		writeRuntimeStatus(p.Store.Dir, st)
+	}
+	if guiOnChange, ok := ctx.Value(statusPersistKey{}).(func(agent.TunnelStatus)); ok && guiOnChange != nil {
+		tracker.SetOnChange(func(st agent.TunnelStatus) {
+			writeRuntimeStatus(p.Store.Dir, st)
+			guiOnChange(st)
+		})
+	} else {
+		tracker.SetOnChange(persistStatus)
+	}
+
 	credential := record.Session()
 	const recoverMessage = "اعتبار دستگاه منقضی یا رد شده است. matrica-agent recover را اجرا کنید."
 	if !credential.CanAttempt(now()) {
+		tracker.SetTerminal(agent.PhaseCredentialExpired, "credential_expired", "اعتبار دستگاه منقضی شده است")
 		fmt.Fprintln(stderr, recoverMessage)
 		return 1
 	}
@@ -110,7 +146,7 @@ func runTunnel(ctx context.Context, args []string, stderr io.Writer, now func() 
 	err = agent.RunWithConfig(ctx, *gateway, agent.DeviceCredential{
 		ID: record.CredentialID, Secret: record.Secret, ExpiresAt: record.ExpiresAt, Session: &credential,
 	}, agent.Config{
-		Local: local, Resources: resources,
+		Local: local, Status: tracker, Resources: resources,
 		GatewayTLS:   gatewayTLS,
 		CollectorURL: collectorURL,
 		CollectorTLS: collectorTLS,

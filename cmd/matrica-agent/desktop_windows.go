@@ -6,15 +6,18 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"os"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
 	"github.com/lxn/walk"
 	gui "github.com/lxn/walk/declarative"
+	"github.com/matricateam/matrica-agent/internal/agent"
 	"github.com/matricateam/matrica-agent/internal/profile"
 	"golang.org/x/sys/windows"
 )
@@ -29,7 +32,7 @@ func runDesktop(args []string) int {
 
 func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func(), func())) int {
 	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
+	defer runtime.LockOSThread()
 
 	const title = "Matrica Agent"
 	flags := flag.NewFlagSet(title, flag.ContinueOnError)
@@ -52,6 +55,22 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 		walk.MsgBox(nil, title, explain(err), walk.MsgBoxIconError)
 		return 1
 	}
+
+	var activateWindow atomic.Pointer[func()]
+	releaseInstance, activated, err := acquireGUIInstance(catalog.Dir, func() {
+		if fn := activateWindow.Load(); fn != nil {
+			(*fn)()
+		}
+	})
+	if err != nil {
+		walk.MsgBox(nil, title, explain(err), walk.MsgBoxIconError)
+		return 1
+	}
+	if activated {
+		return 0
+	}
+	defer releaseInstance()
+
 	p, err := chooseGUIProfile(catalog, *profileID)
 	if err != nil {
 		walk.MsgBox(nil, title, explain(err), walk.MsgBoxIconError)
@@ -72,14 +91,14 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 		notify                                                   *walk.NotifyIcon
 		trayStart, trayStop                                      *walk.Action
 		control, gateway, resource                               *walk.LineEdit
-		openProfile                                              *walk.Label
+		openProfile, activeConnections                           *walk.Label
 		profileList                                              *walk.ComboBox
 		profileIDs                                               []string
 		profileName, dataDir                                     *walk.LineEdit
 		autoConnect                                              *walk.CheckBox
 		selectProfile, createProfile, saveProfile, deleteProfile *walk.PushButton
 		node, token                                              *walk.LineEdit
-		credential, state, message                               *walk.Label
+		credential, state, serviceHealth, message                *walk.Label
 		enrollmentHint                                           *walk.Label
 		enroll, recoverNode, resetCred                           *walk.PushButton
 		start, stop, exit                                        *walk.PushButton
@@ -89,27 +108,33 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 	trayNotified := false
 	refresh := func() {
 		view := controller.view()
-		var statusText string
+		statusText := view.TunnelLabel
 		switch view.Operation {
-		case "running":
-			statusText = "در حال اجرا"
 		case "stopping":
 			statusText = "در حال توقف"
 		case "enrolling":
 			statusText = "در حال ثبت یا بازیابی"
-		default:
-			statusText = "متوقف"
+		}
+		if view.TunnelStatus.TunnelID != "" && view.TunnelStatus.Phase == agent.PhaseConnected {
+			statusText += "  ·  " + view.TunnelStatus.TunnelID
 		}
 		_ = state.SetText(statusText)
 		if notify != nil {
-			_ = notify.SetToolTip(title + " — " + statusText)
+			tip := fmt.Sprintf("%s — %s (فعال: %d)", title, statusText, view.ActiveCount)
+			_ = notify.SetToolTip(tip)
 		}
+		_ = activeConnections.SetText(formatActiveConnections(view))
+		_ = serviceHealth.SetText(formatServiceHealthSummary(view.TunnelStatus.Services))
 		text := view.Credential
 		if view.Node != "" {
 			text += "  ·  " + view.Node
 		}
 		_ = credential.SetText(text)
-		_ = message.SetText(view.Message)
+		msgText := view.Message
+		if msgText == "" && view.TunnelStatus.ErrorMessage != "" {
+			msgText = view.TunnelStatus.ErrorMessage
+		}
+		_ = message.SetText(msgText)
 		_ = dataDir.SetText(view.Dir)
 		_ = openProfile.SetText(view.ProfileName)
 		idle := view.Operation == "" && !exiting
@@ -124,9 +149,10 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 		resetCred.SetEnabled(idle && view.Node != "")
 		resetCred.SetVisible(view.Node != "")
 		node.SetEnabled(idle && view.Node == "")
-		profileList.SetEnabled(idle && len(profileIDs) != 0)
-		selectProfile.SetEnabled(idle && len(profileIDs) != 0)
-		createProfile.SetEnabled(idle)
+		// Switching or creating profiles stays enabled while other profiles run.
+		profileList.SetEnabled(!exiting && len(profileIDs) != 0)
+		selectProfile.SetEnabled(!exiting && len(profileIDs) != 0)
+		createProfile.SetEnabled(!exiting)
 		saveProfile.SetEnabled(idle && view.ProfileID != "")
 		deleteProfile.SetEnabled(idle && view.ProfileID != "")
 		autoConnect.SetEnabled(idle && view.ProfileID != "")
@@ -206,6 +232,7 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 		refresh()
 	}
 	showWindow := func() {
+		restoreForeground(uintptr(window.Handle()))
 		window.Show()
 		_ = window.Activate()
 	}
@@ -222,8 +249,8 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 		}
 	}
 	layout := gui.MainWindow{
-		AssignTo: &window, Title: title, Size: gui.Size{Width: 700, Height: 720},
-		MinSize: gui.Size{Width: 600, Height: 645}, RightToLeftLayout: true,
+		AssignTo: &window, Title: title, Size: gui.Size{Width: 740, Height: 780},
+		MinSize: gui.Size{Width: 620, Height: 700}, RightToLeftLayout: true,
 		Font: gui.Font{Family: font, PointSize: 10}, Layout: gui.VBox{},
 		Children: []gui.Widget{
 			gui.GroupBox{Title: "پروفایل‌های محلی", Layout: gui.Grid{Columns: 2}, Children: []gui.Widget{
@@ -234,10 +261,12 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 				gui.PushButton{AssignTo: &saveProfile, Text: "ذخیرهٔ تنظیمات", OnClicked: func() { manage("save-profile") }},
 				gui.PushButton{AssignTo: &deleteProfile, Text: "حذف محلی", OnClicked: func() { manage("delete-profile") }},
 			}},
-			gui.GroupBox{Title: "وضعیت دستگاه", Layout: gui.Grid{Columns: 2}, Children: []gui.Widget{
+			gui.GroupBox{Title: "وضعیت دستگاه و تونل", Layout: gui.Grid{Columns: 2}, Children: []gui.Widget{
 				gui.Label{Text: "پروفایل باز"}, gui.Label{AssignTo: &openProfile},
+				gui.Label{Text: "اتصال‌های فعال"}, gui.Label{AssignTo: &activeConnections},
 				gui.Label{Text: "اعتبار محلی"}, gui.Label{AssignTo: &credential},
-				gui.Label{Text: "Agent"}, gui.Label{AssignTo: &state},
+				gui.Label{Text: "وضعیت تونل"}, gui.Label{AssignTo: &state},
+				gui.Label{Text: "سلامت سرویس‌ها"}, gui.Label{AssignTo: &serviceHealth},
 				gui.Label{Text: "مسیر داده"}, gui.LineEdit{AssignTo: &dataDir, ReadOnly: true},
 			}},
 			gui.GroupBox{Title: "اجرای Agent", Layout: gui.Grid{Columns: 2}, Children: []gui.Widget{
@@ -266,7 +295,10 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 			gui.Label{AssignTo: &message, Text: " ", MinSize: gui.Size{Height: 25}},
 			gui.VSpacer{},
 			gui.Composite{Layout: gui.HBox{MarginsZero: true}, Children: []gui.Widget{
-				gui.PushButton{Text: "درخواست‌های سرویس", OnClicked: func() { showServices(window, controller) }}, gui.HSpacer{}, gui.PushButton{AssignTo: &exit, Text: "خروج (Exit)", OnClicked: exitWindow},
+				gui.PushButton{Text: "درخواست‌های سرویس", OnClicked: func() { showServices(window, controller) }},
+				gui.PushButton{Text: "گزارش تشخیصی", OnClicked: func() { showDiagnostics(window, controller) }},
+				gui.HSpacer{},
+				gui.PushButton{AssignTo: &exit, Text: "خروج (Exit)", OnClicked: exitWindow},
 			}},
 		},
 	}
@@ -274,6 +306,11 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 		walk.MsgBox(nil, title, err.Error(), walk.MsgBoxIconError)
 		return 1
 	}
+	bringToFront := func() {
+		window.Synchronize(showWindow)
+	}
+	activateWindow.Store(&bringToFront)
+
 	if icon := walk.IconApplication(); icon != nil {
 		_ = window.SetIcon(icon)
 	}
@@ -326,6 +363,7 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 			}
 			return
 		}
+		controller.stopAll()
 		done := controller.pending()
 		if done == nil {
 			cancel()
@@ -372,6 +410,79 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 	return window.Run()
 }
 
+func restoreForeground(hwnd uintptr) {
+	if hwnd == 0 {
+		return
+	}
+	user32 := windows.NewLazySystemDLL("user32.dll")
+	const swRestore = 9
+	_, _, _ = user32.NewProc("ShowWindow").Call(hwnd, swRestore)
+	_, _, _ = user32.NewProc("SetForegroundWindow").Call(hwnd)
+}
+
+func formatActiveConnections(view guiView) string {
+	var parts []string
+	for _, s := range view.ProfileSummaries {
+		if s.Operation == "running" || s.TunnelStatus.Phase == agent.PhaseConnected || s.TunnelStatus.Phase == agent.PhaseConnecting || s.TunnelStatus.Phase == agent.PhaseRetrying {
+			parts = append(parts, s.Name+": "+s.TunnelLabel)
+		}
+	}
+	if len(parts) == 0 {
+		return "۰ پروفایل فعال"
+	}
+	return fmt.Sprintf("%d پروفایل فعال (%s)", len(parts), strings.Join(parts, " · "))
+}
+
+func formatServiceHealthSummary(services []agent.ServiceHealth) string {
+	if len(services) == 0 {
+		return "سرویسی گزارش نشده است"
+	}
+	parts := make([]string, 0, len(services))
+	for _, s := range services {
+		label := s.Name
+		if label == "" {
+			label = s.ID
+		}
+		entry := label + ": " + agent.ServiceStatusLabel(s.Status)
+		if s.ErrorReason != "" {
+			entry += " (" + agent.ServiceReasonLabel(s.ErrorReason) + ")"
+		}
+		parts = append(parts, entry)
+	}
+	return strings.Join(parts, "  ·  ")
+}
+
+func showDiagnostics(owner *walk.MainWindow, g *agentGUI) {
+	view := g.view()
+	var lines []string
+	lines = append(lines, view.DiagnosticReport)
+	if len(view.ProfileSummaries) > 1 {
+		lines = append(lines, "", "--- خلاصهٔ همهٔ پروفایل‌ها ---")
+		for _, s := range view.ProfileSummaries {
+			lines = append(lines, s.TunnelStatus.DiagnosticReport(s.Name, s.Node), "")
+		}
+	}
+	report := strings.TrimSpace(strings.Join(lines, "\n"))
+	var dlg *walk.Dialog
+	_, err := (gui.Dialog{
+		AssignTo:          &dlg,
+		Title:             "گزارش تشخیصی (بدون اطلاعات حساس)",
+		RightToLeftLayout: true,
+		MinSize:           gui.Size{Width: 540, Height: 380},
+		Layout:            gui.VBox{},
+		Children: []gui.Widget{
+			gui.TextEdit{Text: report, ReadOnly: true, VScroll: true},
+			gui.Composite{Layout: gui.HBox{MarginsZero: true}, Children: []gui.Widget{
+				gui.HSpacer{},
+				gui.PushButton{Text: "بستن", OnClicked: func() { dlg.Accept() }},
+			}},
+		},
+	}).Run(owner)
+	if err != nil {
+		walk.MsgBox(owner, "گزارش تشخیصی", report, walk.MsgBoxIconInformation)
+	}
+}
+
 func desktopFont() (string, func()) {
 	gdi := windows.NewLazySystemDLL("gdi32.dll")
 	add := gdi.NewProc("AddFontMemResourceEx")
@@ -385,9 +496,11 @@ func desktopFont() (string, func()) {
 }
 
 func showServices(owner *walk.MainWindow, g *agentGUI) {
-	requests := g.services.Requests()
+	view := g.view()
+	svcs := g.servicesFor(view.ProfileID)
+	requests := svcs.Requests()
 	if len(requests) == 0 {
-		active := g.services.Active()
+		active := svcs.Active()
 		if len(active) == 0 {
 			walk.MsgBox(owner, "سرویس‌ها", "درخواست جدیدی موجود نیست", walk.MsgBoxIconInformation)
 			return
@@ -410,15 +523,15 @@ func showServices(owner *walk.MainWindow, g *agentGUI) {
 		}
 		key := entry.Key
 		decide := func(approve bool) {
-			if err := g.services.Decide(key, approve); err != nil {
+			if err := svcs.Decide(key, approve); err != nil {
 				status.SetText(err.Error())
 				return
 			}
 			dialog.Accept()
 		}
 		test := func() {
-			err := g.services.Test(g.ctx, key, address.Text(), path.Text())
-			for _, current := range g.services.Requests() {
+			err := svcs.Test(g.ctx, key, address.Text(), path.Text())
+			for _, current := range svcs.Requests() {
 				if current.ID != entry.ID || current.Name != entry.Name || current.Kind != entry.Kind {
 					continue
 				}

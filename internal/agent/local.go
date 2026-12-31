@@ -281,6 +281,24 @@ func (l *LocalServices) Active() []LocalRequest {
 	return l.snapshot(false, true)
 }
 
+func (l *LocalServices) names() map[string]string {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.items) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(l.items))
+	for id, r := range l.items {
+		if r != nil && r.Name != "" {
+			out[id] = r.Name
+		}
+	}
+	return out
+}
+
 func (l *LocalServices) snapshot(includeRequests, includeActive bool) []LocalRequest {
 	l.mu.Lock()
 	defer l.mu.Unlock()

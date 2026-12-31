@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/matricateam/matrica-agent/internal/agent"
 	"github.com/matricateam/matrica-agent/internal/control"
 	"github.com/matricateam/matrica-agent/internal/credstore"
 	"github.com/matricateam/matrica-agent/internal/profile"
@@ -68,7 +69,7 @@ func runProfile(args []string, stdout, stderr io.Writer) int {
 			return fail(stderr, err)
 		}
 		if *machine {
-			return printProfiles(profiles, stdout, stderr, time.Now())
+			return printProfiles(catalog.Dir, profiles, stdout, stderr, time.Now())
 		}
 		for _, p := range profiles {
 			fmt.Fprintf(stdout, "%s\t%s\n", p.ID, p.Name)
@@ -190,19 +191,20 @@ func cliSetting(fs *flag.FlagSet, flagName, envDefault, saved string) string {
 
 // Only explicitly selected, non-secret metadata may cross the app process boundary.
 type profileView struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Dir        string `json:"dir"`
-	Control    string `json:"control"`
-	Gateway    string `json:"gateway"`
-	Auto       bool   `json:"auto"`
-	Legacy     bool   `json:"legacy"`
-	Credential string `json:"credential"`
-	Node       string `json:"node"`
-	Expiry     string `json:"expiry"`
+	ID         string              `json:"id"`
+	Name       string              `json:"name"`
+	Dir        string              `json:"dir"`
+	Control    string              `json:"control"`
+	Gateway    string              `json:"gateway"`
+	Auto       bool                `json:"auto"`
+	Legacy     bool                `json:"legacy"`
+	Credential string              `json:"credential"`
+	Node       string              `json:"node"`
+	Expiry     string              `json:"expiry"`
+	Tunnel     *agent.TunnelStatus `json:"tunnel,omitempty"`
 }
 
-func printProfiles(profiles []profile.Profile, out, stderr io.Writer, now time.Time) int {
+func printProfiles(catalogDir string, profiles []profile.Profile, out, stderr io.Writer, now time.Time) int {
 	rows := make([]profileView, 0, len(profiles))
 	for _, p := range profiles {
 		row := profileView{ID: p.ID, Name: p.Name, Dir: p.Store.Dir, Control: p.Control, Gateway: p.Gateway, Auto: p.AutoConnect, Legacy: p.Migrated, Credential: "MISSING"}
@@ -217,6 +219,10 @@ func printProfiles(profiles []profile.Profile, out, stderr io.Writer, now time.T
 			}
 		case !errors.Is(err, credstore.ErrNotFound):
 			row.Credential = "UNREADABLE"
+		}
+		if st, ok := readRuntimeStatus(catalogDir, p.Store.Dir, row.Node); ok {
+			stCopy := st
+			row.Tunnel = &stCopy
 		}
 		rows = append(rows, row)
 	}
