@@ -7,6 +7,7 @@ package main
 #cgo LDFLAGS: -framework AppKit -framework WebKit
 #include <stdlib.h>
 void matricaRunDesktop(const char *url);
+void matricaActivateDesktop(void);
 void matricaFinishDesktop(void);
 void matricaShowDesktopError(void);
 */
@@ -19,7 +20,6 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
-	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -43,7 +43,9 @@ func runDarwinDesktop(args []string) int {
 	finished := make(chan int, 1)
 	go func() {
 		flags := append(append([]string{}, args...), "--no-browser", "--no-tray")
-		code := runBrowserGUI(ctx, flags, output, os.Stderr, time.Now, run)
+		code := runBrowserGUIWithActivate(ctx, flags, output, os.Stderr, time.Now, run, func(string) {
+			C.matricaActivateDesktop()
+		})
 		finished <- code
 		output.Close()
 	}()
@@ -55,8 +57,17 @@ func runDarwinDesktop(args []string) int {
 		}
 		return code
 	}
+	localURL, ok := parseLocalGUIURL(line)
+	if !ok {
+		// Another instance is already running and has been activated, or no URL was emitted.
+		code := <-finished
+		if code != 0 {
+			C.matricaShowDesktopError()
+		}
+		return code
+	}
 
-	guiURL := C.CString(strings.TrimSpace(line))
+	guiURL := C.CString(localURL)
 	defer C.free(unsafe.Pointer(guiURL))
 	result := make(chan int, 1)
 	go func() {

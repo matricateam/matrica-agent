@@ -441,6 +441,11 @@ func (p *probes) update(report healthReport, configVersion uint64) {
 		close(p.changed)
 		p.changed = make(chan struct{})
 	}
+	if p.runtime != nil && p.runtime.status != nil {
+		resources := append([]health(nil), report.Resources...)
+		names := p.runtime.local.names()
+		p.runtime.status.updateServices(resources, names)
+	}
 }
 
 func (p *probes) setAssignments(synced bool, next map[string]string) {

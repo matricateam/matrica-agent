@@ -69,16 +69,12 @@ func startTray(ctx context.Context, gui *agentGUI, url string, cancel context.Ca
 
 		syncState := func() {
 			view := gui.view()
-			var statusText string
+			statusText := view.TunnelLabel
 			switch view.Operation {
-			case "running":
-				statusText = "در حال اجرا"
 			case "stopping":
 				statusText = "در حال توقف"
 			case "enrolling":
 				statusText = "در حال ثبت یا بازیابی"
-			default:
-				statusText = "متوقف"
 			}
 			systray.SetTooltip(title + " — " + statusText)
 			if view.Operation == "" {

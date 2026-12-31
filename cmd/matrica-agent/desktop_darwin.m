@@ -60,6 +60,17 @@ static void installMenu(void) {
     decisionHandler(localPage ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
 }
 
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
+    if (self.window != nil) {
+        if (self.window.isMiniaturized) {
+            [self.window deminiaturize:nil];
+        }
+        [self.window makeKeyAndOrderFront:nil];
+    }
+    [NSApp activateIgnoringOtherApps:YES];
+    return YES;
+}
+
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)application {
     return YES;
 }
@@ -88,6 +99,19 @@ void matricaRunDesktop(const char *url) {
         [app run];
         app.delegate = nil;
     }
+}
+
+void matricaActivateDesktop(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        MatricaAppDelegate *delegate = (MatricaAppDelegate *)NSApp.delegate;
+        if (delegate.window != nil) {
+            if (delegate.window.isMiniaturized) {
+                [delegate.window deminiaturize:nil];
+            }
+            [delegate.window makeKeyAndOrderFront:nil];
+        }
+        [NSApp activateIgnoringOtherApps:YES];
+    });
 }
 
 void matricaFinishDesktop(void) {

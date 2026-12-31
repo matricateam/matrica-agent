@@ -3,13 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  {{if or (eq .Operation "enrolling") (eq .Operation "stopping")}}<meta http-equiv="refresh" content="2">{{end}}
+  {{if .AutoRefresh}}<meta http-equiv="refresh" content="2">{{end}}
   <title>Matrica Agent</title>
   <style>
     @font-face { font-family: Estedad; src: url("./estedad.ttf") format("truetype"); font-weight: 100 900; font-display: swap; }
     :root { color-scheme: light; font-family: Estedad, Tahoma, sans-serif; color: #172a28; background: #eef4f1; }
     body { margin: 0; }
-    main { max-width: 760px; margin: 0 auto; padding: 3rem 1rem; }
+    main { max-width: 820px; margin: 0 auto; padding: 2.5rem 1rem; }
     h1 { margin: 0 0 1.25rem; text-align: right; letter-spacing: -.025em; }
     h2 { font-size: 1.1rem; margin: 0 0 1rem; }
     section { background: #fff; border: 1px solid #d5e0dc; border-radius: 12px; padding: 1.25rem; margin-bottom: 1rem; }
@@ -31,23 +31,84 @@
     .message { margin: 1rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
     code { direction: ltr; unicode-bidi: isolate; overflow-wrap: anywhere; }
     .service-card + .service-card { margin-top: .9rem; padding-top: .9rem; border-top: 1px solid #e2eae7; }
+    .badge { display: inline-block; padding: .15rem .55rem; border-radius: 999px; font-size: .88rem; border: 1px solid #b9cdc6; background: #f2f7f5; }
+    .badge-connected, .badge-ready { background: #e6f6ee; border-color: #6ab596; color: #14533c; }
+    .badge-connecting, .badge-retrying { background: #fff7e6; border-color: #e0b454; color: #7a4f01; }
+    .badge-error, .badge-credential_revoked, .badge-credential_expired, .badge-not_ready { background: #fdecec; border-color: #df8d8d; color: #7c1f1f; }
+    .profile-table { width: 100%; border-collapse: collapse; margin-bottom: .75rem; font-size: .94rem; }
+    .profile-table th, .profile-table td { text-align: right; padding: .5rem .55rem; border-bottom: 1px solid #e5eeea; vertical-align: middle; }
+    .profile-table tr.selected { background: #f4faf7; }
+    pre.diag { direction: ltr; text-align: left; background: #f6faf8; border: 1px solid #d5e0dc; border-radius: 8px; padding: .85rem; overflow-x: auto; font-size: .85rem; line-height: 1.5; margin: .75rem 0 0; }
   </style>
 </head>
 <body>
 <main>
   <h1><bdi dir="ltr">Matrica Agent</bdi></h1>
+
+  {{if .ProfileSummaries}}
+  <section aria-labelledby="connections-overview">
+    <h2 id="connections-overview">وضعیت هم‌زمان پروفایل‌ها (اتصال‌های فعال: {{.ActiveCount}})</h2>
+    <table class="profile-table">
+      <thead>
+        <tr>
+          <th>پروفایل</th>
+          <th>شناسهٔ دستگاه</th>
+          <th>وضعیت تونل</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .ProfileSummaries}}
+        <tr{{if .Selected}} class="selected"{{end}}>
+          <td><bdi>{{.Name}}</bdi>{{if .Selected}} · <strong>باز</strong>{{end}}</td>
+          <td>{{if .Node}}<code>{{.Node}}</code>{{else}}ثبت نشده{{end}}</td>
+          <td><span class="badge badge-{{.TunnelStatus.Phase}}">{{.TunnelLabel}}</span></td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </section>
+  {{end}}
+
   <section aria-labelledby="status">
-    <h2 id="status">وضعیت دستگاه</h2>
+    <h2 id="status">وضعیت دستگاه و تونل</h2>
     <dl>
       {{if .ProfileName}}<dt>پروفایل باز</dt><dd><bdi>{{.ProfileName}}</bdi></dd>{{end}}
       <dt>اعتبار محلی</dt><dd>{{.Credential}}</dd>
       {{if .Node}}<dt>شناسهٔ دستگاه</dt><dd><code>{{.Node}}</code></dd>{{end}}
-      <dt>Agent</dt><dd>{{if eq .Operation "running"}}در حال اجرا{{else if eq .Operation "stopping"}}در حال توقف{{else if eq .Operation "enrolling"}}در حال ثبت یا بازیابی{{else}}متوقف{{end}}</dd>
+      <dt>عملیات Agent</dt><dd>{{if eq .Operation "running"}}در حال اجرا{{else if eq .Operation "stopping"}}در حال توقف{{else if eq .Operation "enrolling"}}در حال ثبت یا بازیابی{{else}}متوقف{{end}}</dd>
+      <dt>وضعیت واقعی تونل</dt><dd><span class="badge badge-{{.TunnelStatus.Phase}}">{{.TunnelLabel}}</span></dd>
+      {{if .TunnelStatus.TunnelID}}<dt>شناسهٔ تونل</dt><dd><code>{{.TunnelStatus.TunnelID}}</code></dd>{{end}}
+      {{if .TunnelStatus.LastSuccessAt}}<dt>آخرین اتصال موفق</dt><dd><code>{{formatTime .TunnelStatus.LastSuccessAt}}</code></dd>{{end}}
+      {{if .TunnelStatus.NextRetryAt}}<dt>تلاش مجدد بعدی</dt><dd><code>{{formatTime .TunnelStatus.NextRetryAt}}</code></dd>{{end}}
+      {{if .TunnelStatus.ErrorMessage}}<dt>علت آخرین خطا</dt><dd>{{.TunnelStatus.ErrorMessage}}{{if .TunnelStatus.ErrorCode}} (<code>{{.TunnelStatus.ErrorCode}}</code>){{end}}</dd>{{end}}
       <dt>مسیر داده</dt><dd><code>{{.Dir}}</code></dd>
     </dl>
     {{if .Message}}<p class="message" role="status">{{.Message}}</p>{{end}}
+    <details>
+      <summary>گزارش تشخیصی (بدون اطلاعات حساس)</summary>
+      <pre class="diag">{{.DiagnosticReport}}</pre>
+    </details>
     <a class="refresh" href="{{.Path}}">به‌روزرسانی وضعیت</a>
   </section>
+
+  {{if .TunnelStatus.Services}}
+  <section aria-labelledby="service-health">
+    <h2 id="service-health">سلامت سرویس‌های محلی (جدا از اتصال تونل)</h2>
+    {{range .TunnelStatus.Services}}
+    <div class="service-card">
+      <dl>
+        {{if .Name}}<dt>نام سرویس</dt><dd><bdi>{{.Name}}</bdi></dd>{{end}}
+        <dt>شناسهٔ سرویس</dt><dd><code>{{.ID}}</code></dd>
+        <dt>سلامت سرویس</dt><dd><span class="badge badge-{{.Status}}">{{serviceStatusLabel .Status}}</span></dd>
+        <dt>آخرین موفقیت سلامت</dt><dd><code>{{formatTime .LastSuccessAt}}</code></dd>
+        {{if .LatencyMs}}<dt>زمان پاسخ</dt><dd><code>{{.LatencyMs}} ms</code></dd>{{end}}
+        {{if .ErrorReason}}<dt>علت خطای سلامت</dt><dd>{{serviceReasonLabel .ErrorReason}} (<code>{{.ErrorReason}}</code>)</dd>{{end}}
+      </dl>
+    </div>
+    {{end}}
+  </section>
+  {{end}}
+
   {{range .Services}}
   <section aria-labelledby="service-{{.ID}}">
     <form method="post" action="{{$.Path}}" autocomplete="off">
@@ -61,6 +122,7 @@
         {{if .Target.HealthPath}}<dt>مسیر سلامت</dt><dd><code>{{.Target.HealthPath}}</code></dd>{{end}}
         {{if .Tested}}<dt>نشانی آزموده‌شده</dt><dd><code>{{.Target.URL}}{{.Target.HealthPath}}</code></dd>{{end}}
       </dl>
+      <input type="hidden" name="profile" value="{{$.ProfileID}}">
       <input type="hidden" name="request" value="{{.Key}}">
       {{if .Message}}<p class="message" role="status">{{.Message}}</p>{{end}}
       <label for="addr-{{.ID}}">نشانی محلی با پورت (شامل پروتکل، میزبان و پورت)</label>
@@ -75,6 +137,7 @@
     </form>
   </section>
   {{end}}
+
   {{if .ActiveServices}}
   <section aria-labelledby="active-services">
     <h2 id="active-services">سرویس‌های تأییدشدهٔ این نشست</h2>
@@ -93,23 +156,24 @@
     {{end}}
   </section>
   {{end}}
+
   <form method="post" action="{{.Path}}" autocomplete="off">
     <input type="hidden" name="current_profile" value="{{.ProfileID}}">
     <section aria-labelledby="profiles">
       <h2 id="profiles">پروفایل‌های محلی</h2>
       {{if .Profiles}}
-      <label for="profile">انتخاب پروفایل</label>
+      <label for="profile">انتخاب پروفایل (قابل تغییر هنگام اجرای پروفایل‌های دیگر)</label>
       <select id="profile" name="profile" dir="auto">
         {{range .Profiles}}<option value="{{.ID}}" {{if eq .ID $.ProfileID}}selected{{end}}>{{.Name}}</option>{{end}}
       </select>
       <div class="actions">
-        <button name="action" value="select-profile" {{if .Operation}}disabled{{end}}>بازکردن پروفایل</button>
+        <button name="action" value="select-profile">بازکردن پروفایل</button>
       </div>
       {{end}}
       <label for="profile-name">نام پروفایل تازه</label>
       <input id="profile-name" name="name" dir="auto" maxlength="100">
       <div class="actions">
-        <button name="action" value="create-profile" {{if .Operation}}disabled{{end}}>ساخت پروفایل</button>
+        <button name="action" value="create-profile">ساخت پروفایل</button>
       </div>
       {{if .ProfileID}}
       <details>

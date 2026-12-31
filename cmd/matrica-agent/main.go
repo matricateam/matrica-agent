@@ -122,9 +122,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	store := p.Store
 	if cmd == "status" {
 		if *machine {
-			return printProfiles([]profile.Profile{p}, stdout, stderr, now())
+			return printProfiles(catalog.Dir, []profile.Profile{p}, stdout, stderr, now())
 		}
-		return status(store, stdout, stderr, now())
+		return status(catalog.Dir, p, stdout, stderr, now())
 	}
 	*controlURL = cliSetting(fs, "control", *controlURL, p.Control)
 	if *controlURL == "" {
@@ -168,6 +168,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		if rec, err = svc.Recover(ctx, token, *node); err != nil {
 			return fail(stderr, err)
 		}
+		clearRuntimeStatus(store.Dir)
 		fmt.Fprintf(stdout, "همان Node بازیابی شد. node_id=%s، اعتبار تازه تا %s معتبر است.\n", rec.NodeID, rec.ExpiresAt.UTC().Format(time.RFC3339))
 		return 0
 	case *approval != "":
@@ -192,12 +193,13 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			return fail(stderr, err)
 		}
 	}
+	clearRuntimeStatus(store.Dir)
 	fmt.Fprintf(stdout, "دستگاه ثبت شد. node_id=%s، اعتبار تا %s معتبر است.\n", rec.NodeID, rec.ExpiresAt.UTC().Format(time.RFC3339))
 	return 0
 }
 
-func status(store *credstore.Store, stdout, stderr io.Writer, now time.Time) int {
-	rec, err := store.Load()
+func status(catalogDir string, p profile.Profile, stdout, stderr io.Writer, now time.Time) int {
+	rec, err := p.Store.Load()
 	if errors.Is(err, credstore.ErrNotFound) {
 		fmt.Fprintln(stdout, "این دستگاه هنوز ثبت نشده است. matrica-agent enroll را اجرا کنید.")
 		return 1
@@ -207,9 +209,15 @@ func status(store *credstore.Store, stdout, stderr io.Writer, now time.Time) int
 	}
 	if rec.Session().CanAttempt(now) {
 		fmt.Fprintf(stdout, "node_id=%s، credential_id=%s، معتبر تا %s\n", rec.NodeID, rec.CredentialID, rec.ExpiresAt.UTC().Format(time.RFC3339))
+		if rtStatus, ok := readRuntimeStatus(catalogDir, p.Store.Dir, rec.NodeID); ok {
+			fmt.Fprintln(stdout, rtStatus.DiagnosticReport(p.Name, rec.NodeID))
+		}
 		return 0
 	}
 	fmt.Fprintf(stdout, "اعتبار node_id=%s منقضی شده است. از داشبورد توکن بازیابی بگیرید و matrica-agent recover را اجرا کنید.\n", rec.NodeID)
+	if rtStatus, ok := readRuntimeStatus(catalogDir, p.Store.Dir, rec.NodeID); ok {
+		fmt.Fprintln(stdout, rtStatus.DiagnosticReport(p.Name, rec.NodeID))
+	}
 	return 1
 }
 

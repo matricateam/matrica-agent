@@ -78,6 +78,7 @@ type CloseNotice struct {
 
 type Config struct {
 	Local                 *LocalServices
+	Status                *StatusTracker
 	GatewayTLS            *tls.Config
 	CollectorURL          string
 	CollectorTLS          *tls.Config
@@ -125,6 +126,7 @@ type requestOutcome struct {
 
 type Runtime struct {
 	local               *LocalServices
+	status              *StatusTracker
 	routes              atomic.Pointer[routeTable]
 	telemetry           atomic.Pointer[telemetrySink]
 	connected           atomic.Bool
@@ -218,6 +220,7 @@ func NewWithConfig(cfg Config) (*Runtime, error) {
 	}
 
 	rt := &Runtime{local: cfg.Local,
+		status:              cfg.Status,
 		transport:           proxyBase,
 		proxyTransport:      &idleBodyTransport{base: proxyBase, bodyIdleTimeout: bodyIdleTimeout},
 		probeTransport:      probeBase,

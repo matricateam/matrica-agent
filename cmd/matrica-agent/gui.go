@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -58,9 +59,31 @@ var guiFont []byte
 //go:embed estedad-OFL.txt
 var guiFontLicense string
 
-var guiTemplate = template.Must(template.New("agent").Parse(guiHTML))
+var guiFuncs = template.FuncMap{
+	"serviceStatusLabel": agent.ServiceStatusLabel,
+	"serviceReasonLabel": agent.ServiceReasonLabel,
+	"formatTime": func(t *time.Time) string {
+		if t == nil || t.IsZero() {
+			return "—"
+		}
+		return t.UTC().Format(time.RFC3339)
+	},
+}
+
+var guiTemplate = template.Must(template.New("agent").Funcs(guiFuncs).Parse(guiHTML))
 
 type guiSettings = profile.Settings
+
+type profileSummary struct {
+	ID           string
+	Name         string
+	Node         string
+	Selected     bool
+	Operation    string
+	TunnelStatus agent.TunnelStatus
+	TunnelLabel  string
+	Message      string
+}
 
 type guiView struct {
 	Services       []agent.LocalRequest
@@ -69,11 +92,29 @@ type guiView struct {
 	Path, Dir, Node, Credential, Operation, Message string
 	ProfileID, ProfileName                          string
 	Profiles                                        []profile.Profile
+	ProfileSummaries                                []profileSummary
+	TunnelStatus                                    agent.TunnelStatus
+	TunnelLabel                                     string
+	DiagnosticReport                                string
+	ActiveCount                                     int
+	AutoRefresh                                     bool
 }
 
 type guiRunner func(context.Context, []string, io.Reader, io.Writer, io.Writer, func() time.Time) int
 
 type servicesKey struct{}
+type statusKey struct{}
+type statusPersistKey struct{}
+
+type profileRuntime struct {
+	services  *agent.LocalServices
+	tracker   *agent.StatusTracker
+	operation string
+	message   string
+	stop      context.CancelFunc
+	done      chan struct{}
+}
+
 type agentGUI struct {
 	services    agent.LocalServices
 	ctx         context.Context
@@ -92,6 +133,9 @@ type agentGUI struct {
 	stop        context.CancelFunc
 	exit        context.CancelFunc
 	done        chan struct{}
+	sessions    map[string]*profileRuntime
+	primaryKey  string
+	primarySet  bool
 }
 
 func runGUI(ctx context.Context, args []string, stdout, stderr io.Writer, now func() time.Time) int {
@@ -99,6 +143,10 @@ func runGUI(ctx context.Context, args []string, stdout, stderr io.Writer, now fu
 }
 
 func runBrowserGUI(ctx context.Context, args []string, stdout, stderr io.Writer, now func() time.Time, runner guiRunner) int {
+	return runBrowserGUIWithActivate(ctx, args, stdout, stderr, now, runner, nil)
+}
+
+func runBrowserGUIWithActivate(ctx context.Context, args []string, stdout, stderr io.Writer, now func() time.Time, runner guiRunner, onActivate func(string)) int {
 	flags := flag.NewFlagSet("matrica-agent gui", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	var settings guiSettings
@@ -123,6 +171,26 @@ func runBrowserGUI(ctx context.Context, args []string, stdout, stderr io.Writer,
 	if err != nil {
 		return fail(stderr, err)
 	}
+	var activeURL atomic.Value
+	releaseInstance, activated, err := acquireGUIInstance(catalog.Dir, func() {
+		u, _ := activeURL.Load().(string)
+		if onActivate != nil {
+			onActivate(u)
+			return
+		}
+		if u != "" && !*noBrowser {
+			openGUI(u)
+		}
+	})
+	if err != nil {
+		return fail(stderr, err)
+	}
+	if activated {
+		fmt.Fprintln(stdout, "رابط گرافیکی Matrica Agent در حال اجراست و پنجرهٔ فعال جلو آورده شد.")
+		return 0
+	}
+	defer releaseInstance()
+
 	p, err := chooseGUIProfile(catalog, *profileID)
 	if err != nil {
 		return fail(stderr, err)
@@ -146,8 +214,10 @@ func runBrowserGUI(ctx context.Context, args []string, stdout, stderr io.Writer,
 		ctx: ctx, runner: runner, now: now, store: p.Store, profileID: p.ID, profileName: p.Name, catalog: &catalog, host: listener.Addr().String(),
 		path: "/" + hex.EncodeToString(nonce[:]) + "/", settings: settings, exit: cancel,
 	}
+	url := "http://" + gui.host + gui.path
+	activeURL.Store(url)
 	if !*noTray {
-		stopTray := startTray(ctx, gui, "http://"+gui.host+gui.path, cancel)
+		stopTray := startTray(ctx, gui, url, cancel)
 		defer stopTray()
 	}
 	server := &http.Server{
@@ -156,7 +226,6 @@ func runBrowserGUI(ctx context.Context, args []string, stdout, stderr io.Writer,
 	}
 	finished := make(chan error, 1)
 	go func() { finished <- server.Serve(listener) }()
-	url := "http://" + gui.host + gui.path
 	fmt.Fprintln(stdout, url)
 	if !*noBrowser {
 		openGUI(url)
@@ -167,14 +236,21 @@ func runBrowserGUI(ctx context.Context, args []string, stdout, stderr io.Writer,
 	case serveErr = <-finished:
 	}
 	cancel()
+	gui.stopAll()
 	_ = server.Close()
-	if done := gui.pending(); done != nil {
-		<-done
-	}
+	gui.waitAll()
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		return fail(stderr, serveErr)
 	}
 	return 0
+}
+
+func parseLocalGUIURL(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "http://127.0.0.1:") {
+		return "", false
+	}
+	return trimmed, true
 }
 
 func openGUI(url string) {
@@ -190,6 +266,65 @@ func openGUI(url string) {
 		return
 	}
 	go func() { _ = cmd.Run() }()
+}
+
+func (g *agentGUI) newTracker() *agent.StatusTracker {
+	nowFn := g.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return agent.NewStatusTracker(nowFn, nil)
+}
+
+func (g *agentGUI) sessionLocked(id string) *profileRuntime {
+	if g.sessions == nil {
+		g.sessions = make(map[string]*profileRuntime)
+	}
+	if rt, ok := g.sessions[id]; ok {
+		return rt
+	}
+	var svcs *agent.LocalServices
+	if !g.primarySet {
+		g.primarySet = true
+		g.primaryKey = id
+		svcs = &g.services
+	} else {
+		svcs = &agent.LocalServices{}
+	}
+	rt := &profileRuntime{
+		services: svcs,
+		tracker:  g.newTracker(),
+	}
+	g.sessions[id] = rt
+	return rt
+}
+
+func (g *agentGUI) syncSelectedLocked() {
+	rt := g.sessionLocked(g.profileID)
+	g.operation = rt.operation
+	g.stop = rt.stop
+	g.done = rt.done
+	if rt.message != "" {
+		g.message = rt.message
+	}
+}
+
+func (g *agentGUI) servicesFor(profileID string) *agent.LocalServices {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if profileID == "" {
+		profileID = g.profileID
+	}
+	return g.sessionLocked(profileID).services
+}
+
+func (g *agentGUI) statusFor(profileID string) agent.TunnelStatus {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if profileID == "" {
+		profileID = g.profileID
+	}
+	return g.sessionLocked(profileID).tracker.Snapshot()
 }
 
 func (g *agentGUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -230,20 +365,24 @@ func (g *agentGUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if key := r.PostForm.Get("request"); key != "" {
+			svcs := g.servicesFor(r.PostForm.Get("profile"))
 			var err error
 			switch r.PostForm.Get("decision") {
 			case "test":
-				err = g.services.Test(r.Context(), key, r.PostForm.Get("address"), r.PostForm.Get("health"))
+				err = svcs.Test(r.Context(), key, r.PostForm.Get("address"), r.PostForm.Get("health"))
 			case "approve", "reject":
-				err = g.services.Decide(key, r.PostForm.Get("decision") == "approve")
+				err = svcs.Decide(key, r.PostForm.Get("decision") == "approve")
 			default:
 				http.Error(w, "Invalid action", 400)
 				return
 			}
 			g.mu.Lock()
+			rt := g.sessionLocked(g.profileID)
 			if err != nil {
+				rt.message = err.Error()
 				g.message = err.Error()
 			} else {
+				rt.message = ""
 				g.message = ""
 			}
 			g.mu.Unlock()
@@ -261,21 +400,55 @@ func (g *agentGUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (g *agentGUI) show(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	view := g.view()
-	view.Services = g.services.Requests()
-	view.ActiveServices = g.services.Active()
-	var err error
-	view.Profiles, err = g.profiles()
-	if err != nil && view.Message == "" {
-		view.Message = explain(err)
-	}
 	_ = guiTemplate.Execute(w, view)
 }
 
 func (g *agentGUI) view() guiView {
 	g.mu.Lock()
-	view := guiView{guiSettings: g.settings, Path: g.path, Dir: g.store.Dir, ProfileID: g.profileID, ProfileName: g.profileName, Operation: g.operation, Message: g.message}
+	rt := g.sessionLocked(g.profileID)
+	msg := rt.message
+	if msg == "" {
+		msg = g.message
+	}
+	view := guiView{
+		guiSettings: g.settings,
+		Path:        g.path,
+		Dir:         g.store.Dir,
+		ProfileID:   g.profileID,
+		ProfileName: g.profileName,
+		Operation:   rt.operation,
+		Message:     msg,
+	}
+	svcs := rt.services
+	tracker := rt.tracker
 	store := g.store
+	catalog := g.catalog
+
+	// Snapshot active state across all known profile sessions.
+	sessionSnaps := make(map[string]struct {
+		operation string
+		status    agent.TunnelStatus
+		message   string
+	}, len(g.sessions))
+	activeCount := 0
+	for id, s := range g.sessions {
+		st := s.tracker.Snapshot()
+		if s.operation == "running" {
+			activeCount++
+		}
+		sessionSnaps[id] = struct {
+			operation string
+			status    agent.TunnelStatus
+			message   string
+		}{operation: s.operation, status: st, message: s.message}
+	}
 	g.mu.Unlock()
+
+	view.Services = svcs.Requests()
+	view.ActiveServices = svcs.Active()
+	view.TunnelStatus = tracker.Snapshot()
+	view.ActiveCount = activeCount
+
 	record, err := store.Load()
 	switch {
 	case errors.Is(err, credstore.ErrNotFound):
@@ -290,7 +463,63 @@ func (g *agentGUI) view() guiView {
 			view.Credential = "اعتبار محلی منقضی شده"
 		}
 	}
+	if catalog != nil {
+		view.TunnelStatus = resolveDisplayTunnelStatus(catalog.Dir, store.Dir, view.Node, view.Operation, view.TunnelStatus)
+	}
+	view.AutoRefresh = view.Operation == "enrolling" || view.Operation == "stopping" ||
+		view.TunnelStatus.Phase == agent.PhaseConnecting || view.TunnelStatus.Phase == agent.PhaseRetrying
+	view.TunnelLabel = view.TunnelStatus.Label()
+	view.DiagnosticReport = view.TunnelStatus.DiagnosticReport(view.ProfileName, view.Node)
+
+	if catalog != nil {
+		profiles, err := catalog.List()
+		if err != nil {
+			if view.Message == "" {
+				view.Message = explain(err)
+			}
+		} else {
+			view.Profiles = profiles
+			view.ProfileSummaries = make([]profileSummary, 0, len(profiles))
+			summaryActive := 0
+			for _, p := range profiles {
+				snap := sessionSnaps[p.ID]
+				nodeID := ""
+				if rec, rerr := p.Store.Load(); rerr == nil {
+					nodeID = rec.NodeID
+				}
+				st := resolveDisplayTunnelStatus(catalog.Dir, p.Store.Dir, nodeID, snap.operation, snap.status)
+				if snap.operation == "running" || (snap.operation == "" && isProfileLocked(p.Store.Dir)) {
+					summaryActive++
+				}
+				view.ProfileSummaries = append(view.ProfileSummaries, profileSummary{
+					ID:           p.ID,
+					Name:         p.Name,
+					Node:         nodeID,
+					Selected:     p.ID == view.ProfileID,
+					Operation:    snap.operation,
+					TunnelStatus: st,
+					TunnelLabel:  st.Label(),
+					Message:      snap.message,
+				})
+			}
+			view.ActiveCount = summaryActive
+		}
+	}
 	return view
+}
+
+func resolveDisplayTunnelStatus(catalogDir, profileDir, nodeID, operation string, local agent.TunnelStatus) agent.TunnelStatus {
+	if operation == "" && catalogDir != "" {
+		if diskStatus, ok := readRuntimeStatus(catalogDir, profileDir, nodeID); ok {
+			if isProfileLocked(profileDir) || local.UpdatedAt.IsZero() || diskStatus.UpdatedAt.After(local.UpdatedAt) {
+				return diskStatus
+			}
+		}
+	}
+	if local.Phase == "" {
+		local.Phase = agent.PhaseStopped
+	}
+	return local
 }
 
 // chooseGUIProfile opens the configured profile or the first available
@@ -314,6 +543,11 @@ func (g *agentGUI) setProfile(p profile.Profile) {
 	g.profileID, g.profileName = p.ID, p.Name
 	g.store = p.Store
 	g.settings = p.Settings
+	rt := g.sessionLocked(p.ID)
+	g.operation = rt.operation
+	g.stop = rt.stop
+	g.done = rt.done
+	g.message = rt.message
 }
 
 func (g *agentGUI) profiles() ([]profile.Profile, error) {
@@ -326,17 +560,19 @@ func (g *agentGUI) profiles() ([]profile.Profile, error) {
 func (g *agentGUI) manageProfile(action, expected, target, name string, localOnly bool, settings guiSettings) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.catalog == nil || g.operation != "" || g.ctx.Err() != nil {
+	if g.catalog == nil || g.ctx.Err() != nil {
 		return
 	}
 	if expected != g.profileID {
 		g.message = "پروفایل انتخاب‌شده تغییر کرده است. وضعیت را به‌روزرسانی کنید."
 		return
 	}
+	currentRT := g.sessionLocked(g.profileID)
 	var err error
 	var p profile.Profile
 	switch action {
 	case "select-profile":
+		// Switching profiles is allowed even while one or more profiles are running.
 		if target == "" {
 			return
 		}
@@ -346,6 +582,7 @@ func (g *agentGUI) manageProfile(action, expected, target, name string, localOnl
 			g.message = "پروفایل باز شد."
 		}
 	case "create-profile":
+		// Creating a new profile is independent of other running profiles.
 		settings, err = profileSettings(settings)
 		if err == nil {
 			p, err = g.catalog.Create(name, settings)
@@ -355,21 +592,34 @@ func (g *agentGUI) manageProfile(action, expected, target, name string, localOnl
 			g.message = "پروفایل محلی ساخته شد. ثبت دستگاه را جداگانه انجام دهید."
 		}
 	case "save-profile":
+		if currentRT.operation != "" {
+			g.message = "برای ذخیرهٔ تنظیمات، ابتدا این پروفایل را متوقف کنید."
+			return
+		}
 		settings, err = profileSettings(settings)
 		if err == nil {
 			err = g.catalog.Update(g.profileID, func(profile.Settings) (profile.Settings, error) { return settings, nil })
 		}
 		if err == nil {
 			g.settings = settings
-			g.message = "تنظیمات پروفایل ذخیره شد."
+			currentRT.message = "تنظیمات پروفایل ذخیره شد."
+			g.message = currentRT.message
 		}
 	case "delete-profile":
+		if currentRT.operation != "" {
+			g.message = "ابتدا اتصال همین پروفایل را متوقف کنید و سپس حذف محلی را انجام دهید."
+			return
+		}
 		if !localOnly {
 			g.message = "حذف محلی را تأیید کنید. برای لغو دسترسی سرور از داشبورد استفاده کنید."
 			return
 		}
-		err = g.catalog.Delete(g.profileID)
+		deletedID := g.profileID
+		deletedDir := g.store.Dir
+		err = g.catalog.Delete(deletedID)
 		if err == nil {
+			clearRuntimeStatus(deletedDir)
+			delete(g.sessions, deletedID)
 			p, err = chooseGUIProfile(*g.catalog, "")
 		}
 		if err == nil {
@@ -405,13 +655,13 @@ func (g *agentGUI) prepareGUIProfile(action string, settings guiSettings) (guiSe
 	return settings, nil
 }
 
-func (g *agentGUI) commandArgs(command string) []string {
+func (g *agentGUI) commandArgs(command, profileID string, store *credstore.Store) []string {
 	if g.catalog == nil {
-		return []string{command, "--config-dir", g.store.Dir}
+		return []string{command, "--config-dir", store.Dir}
 	}
 	args := []string{command, "--config-dir", g.catalog.Dir}
-	if g.profileID != "" {
-		args = append(args, "--profile", g.profileID)
+	if profileID != "" {
+		args = append(args, "--profile", profileID)
 	}
 	return args
 }
@@ -445,10 +695,13 @@ func (g *agentGUI) apply(action string, settings guiSettings, token, node string
 	}
 	if action == "exit" {
 		g.message = "در حال توقف و خروج…"
-		if g.stop != nil {
-			g.operation = "stopping"
-			g.stop()
+		for _, rt := range g.sessions {
+			if rt.stop != nil {
+				rt.operation = "stopping"
+				rt.stop()
+			}
 		}
+		g.syncSelectedLocked()
 		if g.exit != nil {
 			g.exit()
 		}
@@ -458,19 +711,22 @@ func (g *agentGUI) apply(action string, settings guiSettings, token, node string
 		g.message = "پروفایل انتخاب‌شده تغییر کرده است. وضعیت را به‌روزرسانی کنید."
 		return true
 	}
+	rt := g.sessionLocked(g.profileID)
 	if action == "stop" {
-		if g.stop != nil {
-			g.operation = "stopping"
-			g.stop()
+		if rt.stop != nil {
+			rt.operation = "stopping"
+			rt.stop()
+			g.syncSelectedLocked()
 		}
 		return true
 	}
-	if g.operation != "" {
+	if rt.operation != "" {
 		return true
 	}
 	settings.Control = strings.TrimSpace(settings.Control)
 	settings.Gateway = strings.TrimSpace(settings.Gateway)
 	settings.Resources = strings.TrimSpace(settings.Resources)
+	rt.message = ""
 	g.message = ""
 	if action == "reset" {
 		var err error
@@ -480,85 +736,172 @@ func (g *agentGUI) apply(action string, settings guiSettings, token, node string
 			err = g.store.Clear()
 		}
 		if err != nil {
-			g.message = explain(err)
+			rt.message = explain(err)
 		} else {
-			g.message = "اعتبار محلی پاک شد. اکنون می‌توانید دستگاه را دوباره ثبت کنید."
+			clearRuntimeStatus(g.store.Dir)
+			rt.tracker = g.newTracker()
+			rt.message = "اعتبار محلی پاک شد. اکنون می‌توانید دستگاه را دوباره ثبت کنید."
 		}
+		g.message = rt.message
 		return true
 	}
 	if action == "start" && settings.Gateway == "" {
-		g.message = "نشانی درگاه را وارد کنید."
+		rt.message = "نشانی درگاه را وارد کنید."
+		g.message = rt.message
 		return true
 	}
 	if action != "start" {
 		cleanToken, ok := sanitizeToken(token)
 		if settings.Control == "" || !ok {
-			g.message = "نشانی Control و توکن یک‌خطی را وارد کنید."
+			rt.message = "نشانی Control و توکن یک‌خطی را وارد کنید."
+			g.message = rt.message
 			return true
 		}
 		if action == "enroll" && (len(cleanToken) > 128 || !enrollTokenPattern.MatchString(cleanToken)) {
-			g.message = "قالب توکن ثبت معتبر نیست. توکن ثبت باید با enr_ شروع شود و فقط شامل حروف انگلیسی، رقم، - و _ باشد."
+			rt.message = "قالب توکن ثبت معتبر نیست. توکن ثبت باید با enr_ شروع شود و فقط شامل حروف انگلیسی، رقم، - و _ باشد."
+			g.message = rt.message
 			return true
 		}
 		if action == "recover" && (len(cleanToken) > 128 || !recoverTokenPattern.MatchString(cleanToken)) {
-			g.message = "قالب توکن بازیابی معتبر نیست. توکن بازیابی باید با rec_ شروع شود و فقط شامل حروف انگلیسی، رقم، - و _ باشد."
+			rt.message = "قالب توکن بازیابی معتبر نیست. توکن بازیابی باید با rec_ شروع شود و فقط شامل حروف انگلیسی، رقم، - و _ باشد."
+			g.message = rt.message
 			return true
 		}
 		token = cleanToken
 	}
 	settings, err := g.prepareGUIProfile(action, settings)
 	if err != nil {
-		g.message = explain(err)
+		rt.message = explain(err)
+		g.message = rt.message
 		return true
 	}
 	g.settings = settings
+	// prepareGUIProfile may have created the default profile ID.
+	targetID := g.profileID
+	targetStore := g.store
+	rt = g.sessionLocked(targetID)
+
 	if action == "start" {
-		args := append(g.commandArgs("run"), "--gateway", settings.Gateway)
+		args := append(g.commandArgs("run", targetID, targetStore), "--gateway", settings.Gateway)
 		if settings.Resources != "" {
 			args = append(args, "--resources", settings.Resources)
 		}
 		ctx, cancel := context.WithCancel(g.ctx)
-		g.stop, g.operation = cancel, "running"
-		g.done = make(chan struct{})
-		go g.execute(ctx, cancel, args, "")
+		rt.stop, rt.operation = cancel, "running"
+		rt.done = make(chan struct{})
+		g.syncSelectedLocked()
+		go g.execute(targetID, rt, ctx, cancel, args, "")
 		return true
 	}
-	args := append(g.commandArgs(action), "--control", settings.Control)
+	args := append(g.commandArgs(action, targetID, targetStore), "--control", settings.Control)
 	if action == "recover" {
 		args = append(args, "--node", strings.TrimSpace(node))
 	}
 	ctx, cancel := context.WithTimeout(g.ctx, 25*time.Second)
-	g.operation = "enrolling"
-	g.done = make(chan struct{})
-	go g.execute(ctx, cancel, args, token)
+	rt.operation = "enrolling"
+	rt.stop = cancel
+	rt.done = make(chan struct{})
+	g.syncSelectedLocked()
+	go g.execute(targetID, rt, ctx, cancel, args, token)
 	return true
 }
 
-func (g *agentGUI) execute(ctx context.Context, cancel context.CancelFunc, args []string, token string) {
+func (g *agentGUI) execute(profileID string, rt *profileRuntime, ctx context.Context, cancel context.CancelFunc, args []string, token string) {
 	var stdout, stderr bytes.Buffer
-	code := g.runner(context.WithValue(ctx, servicesKey{}, &g.services), args, strings.NewReader(token+"\n"), &stdout, &stderr, g.now)
+	runCtx := context.WithValue(ctx, servicesKey{}, rt.services)
+	runCtx = context.WithValue(runCtx, statusKey{}, rt.tracker)
+	code := g.runner(runCtx, args, strings.NewReader(token+"\n"), &stdout, &stderr, g.now)
 	cancel()
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	defer close(g.done)
-	g.done = nil
-	g.operation, g.stop = "", nil
+	done := rt.done
+	rt.done = nil
+	rt.operation, rt.stop = "", nil
 	if code == 0 && args[0] == "run" {
-		g.message = "Agent متوقف شد."
-		return
+		if rt.tracker.Snapshot().Phase != agent.PhaseStopped {
+			rt.tracker.SetStopped(true)
+		}
+		rt.message = "Agent متوقف شد."
+	} else {
+		if code == 0 && (args[0] == "enroll" || args[0] == "recover") {
+			// Replace the tracker cleanly so stale credential errors and disk
+			// persistence callbacks from a previous run cannot linger after
+			// successful enrollment or recovery.
+			rt.tracker = g.newTracker()
+		}
+		message := stdout.String()
+		if code != 0 {
+			message = stderr.String()
+		}
+		if token != "" {
+			message = strings.ReplaceAll(message, token, "•••")
+		}
+		rt.message = strings.TrimSpace(message)
 	}
-	message := stdout.String()
-	if code != 0 {
-		message = stderr.String()
+	if g.profileID == profileID {
+		g.operation, g.stop, g.done = "", nil, nil
+		g.message = rt.message
 	}
-	if token != "" {
-		message = strings.ReplaceAll(message, token, "•••")
+	if done != nil {
+		close(done)
 	}
-	g.message = strings.TrimSpace(message)
 }
 
-func (g *agentGUI) pending() <-chan struct{} {
+func (g *agentGUI) stopAll() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.done
+	for _, rt := range g.sessions {
+		if rt.stop != nil {
+			rt.operation = "stopping"
+			rt.stop()
+		}
+	}
+	if g.sessions != nil {
+		g.syncSelectedLocked()
+	}
+}
+
+func (g *agentGUI) waitAll() {
+	for {
+		g.mu.Lock()
+		var wait chan struct{}
+		for _, rt := range g.sessions {
+			if rt.done != nil {
+				wait = rt.done
+				break
+			}
+		}
+		g.mu.Unlock()
+		if wait == nil {
+			return
+		}
+		<-wait
+	}
+}
+
+// pending returns a channel closed when all currently running operations across
+// all profiles have finished.
+func (g *agentGUI) pending() <-chan struct{} {
+	g.mu.Lock()
+	var chans []chan struct{}
+	for _, rt := range g.sessions {
+		if rt.done != nil {
+			chans = append(chans, rt.done)
+		}
+	}
+	g.mu.Unlock()
+	if len(chans) == 0 {
+		return nil
+	}
+	if len(chans) == 1 {
+		return chans[0]
+	}
+	all := make(chan struct{})
+	go func() {
+		for _, ch := range chans {
+			<-ch
+		}
+		close(all)
+	}()
+	return all
 }
