@@ -500,11 +500,11 @@ func TestGUIConcurrentTwoNodesIsolationRecoverAndCLILock(t *testing.T) {
 	_ = sA.Close(4401, "credential_revoked")
 
 	deadline = time.Now().Add(5 * time.Second)
-	for gui.statusFor(pA.ID).Phase != agent.PhaseCredentialRevoked && time.Now().Before(deadline) {
+	for (gui.statusFor(pA.ID).Phase != agent.PhaseCredentialRevoked || gui.view().Operation != "") && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if gui.statusFor(pA.ID).Phase != agent.PhaseCredentialRevoked {
-		t.Fatalf("expected Node A credential_revoked, got %+v", gui.statusFor(pA.ID))
+	if gui.statusFor(pA.ID).Phase != agent.PhaseCredentialRevoked || gui.view().Operation != "" {
+		t.Fatalf("expected Node A credential_revoked and idle, phase=%+v op=%q", gui.statusFor(pA.ID), gui.view().Operation)
 	}
 	if gui.statusFor(pB.ID).Phase != agent.PhaseConnected || bDisconnects.Load() != 0 {
 		t.Fatalf("revocation error on Node A affected Node B: status=%+v disconnects=%d", gui.statusFor(pB.ID), bDisconnects.Load())
@@ -519,10 +519,13 @@ func TestGUIConcurrentTwoNodesIsolationRecoverAndCLILock(t *testing.T) {
 	for gui.view().Operation != "" && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
+	afterRecoverView := gui.view()
+	if !strings.Contains(afterRecoverView.Message, "بازیابی شد") {
+		t.Fatalf("expected Node A recover success message, got %q", afterRecoverView.Message)
+	}
 	if gui.statusFor(pA.ID).Phase != agent.PhaseStopped || gui.statusFor(pA.ID).ErrorCode != "" || gui.statusFor(pA.ID).ErrorMessage != "" {
 		t.Fatalf("Node A tracker kept stale error after recover: %+v", gui.statusFor(pA.ID))
 	}
-	afterRecoverView := gui.view()
 	if afterRecoverView.TunnelStatus.Phase != agent.PhaseStopped || afterRecoverView.TunnelStatus.ErrorCode != "" || afterRecoverView.TunnelStatus.ErrorMessage != "" {
 		t.Fatalf("Node A view kept stale error after recover: %+v", afterRecoverView.TunnelStatus)
 	}
