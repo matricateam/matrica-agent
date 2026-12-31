@@ -104,10 +104,8 @@ func runTunnel(ctx context.Context, args []string, stderr io.Writer, now func() 
 	unlockIdentity, err := acquireIdentityLock(catalog.Dir, p.Store.Dir, record.NodeID)
 	if err != nil {
 		if errors.Is(err, errIdentityBusy) {
-			// Do not overwrite runtime-status.json owned by the active lock holder.
-			if tracker != nil {
-				tracker.SetTerminal(agent.PhaseError, "identity_busy", errIdentityBusy.Error())
-			}
+			// Do not overwrite runtime-status.json or the caller's status tracker
+			// owned by the active lock holder; report the duplicate run via stderr.
 			fmt.Fprintln(stderr, errIdentityBusy.Error())
 			return 1
 		}

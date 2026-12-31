@@ -268,6 +268,14 @@ func openGUI(url string) {
 	go func() { _ = cmd.Run() }()
 }
 
+func (g *agentGUI) newTracker() *agent.StatusTracker {
+	nowFn := g.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return agent.NewStatusTracker(nowFn, nil)
+}
+
 func (g *agentGUI) sessionLocked(id string) *profileRuntime {
 	if g.sessions == nil {
 		g.sessions = make(map[string]*profileRuntime)
@@ -283,13 +291,9 @@ func (g *agentGUI) sessionLocked(id string) *profileRuntime {
 	} else {
 		svcs = &agent.LocalServices{}
 	}
-	nowFn := g.now
-	if nowFn == nil {
-		nowFn = time.Now
-	}
 	rt := &profileRuntime{
 		services: svcs,
-		tracker:  agent.NewStatusTracker(nowFn, nil),
+		tracker:  g.newTracker(),
 	}
 	g.sessions[id] = rt
 	return rt
@@ -444,8 +448,6 @@ func (g *agentGUI) view() guiView {
 	view.ActiveServices = svcs.Active()
 	view.TunnelStatus = tracker.Snapshot()
 	view.ActiveCount = activeCount
-	view.AutoRefresh = view.Operation == "enrolling" || view.Operation == "stopping" ||
-		view.TunnelStatus.Phase == agent.PhaseConnecting || view.TunnelStatus.Phase == agent.PhaseRetrying
 
 	record, err := store.Load()
 	switch {
@@ -461,14 +463,11 @@ func (g *agentGUI) view() guiView {
 			view.Credential = "اعتبار محلی منقضی شده"
 		}
 	}
-	if view.Operation == "" && catalog != nil {
-		if diskStatus, ok := readRuntimeStatus(catalog.Dir, store.Dir, view.Node); ok {
-			// Reflect external CLI activity or persisted diagnostics when GUI isn't running this profile.
-			if view.TunnelStatus.UpdatedAt.IsZero() || diskStatus.UpdatedAt.After(view.TunnelStatus.UpdatedAt) {
-				view.TunnelStatus = diskStatus
-			}
-		}
+	if catalog != nil {
+		view.TunnelStatus = resolveDisplayTunnelStatus(catalog.Dir, store.Dir, view.Node, view.Operation, view.TunnelStatus)
 	}
+	view.AutoRefresh = view.Operation == "enrolling" || view.Operation == "stopping" ||
+		view.TunnelStatus.Phase == agent.PhaseConnecting || view.TunnelStatus.Phase == agent.PhaseRetrying
 	view.TunnelLabel = view.TunnelStatus.Label()
 	view.DiagnosticReport = view.TunnelStatus.DiagnosticReport(view.ProfileName, view.Node)
 
@@ -481,22 +480,16 @@ func (g *agentGUI) view() guiView {
 		} else {
 			view.Profiles = profiles
 			view.ProfileSummaries = make([]profileSummary, 0, len(profiles))
+			summaryActive := 0
 			for _, p := range profiles {
 				snap := sessionSnaps[p.ID]
 				nodeID := ""
 				if rec, rerr := p.Store.Load(); rerr == nil {
 					nodeID = rec.NodeID
 				}
-				st := snap.status
-				if snap.operation == "" {
-					if diskStatus, ok := readRuntimeStatus(catalog.Dir, p.Store.Dir, nodeID); ok {
-						if st.UpdatedAt.IsZero() || diskStatus.UpdatedAt.After(st.UpdatedAt) {
-							st = diskStatus
-						}
-					}
-				}
-				if st.Phase == "" {
-					st.Phase = agent.PhaseStopped
+				st := resolveDisplayTunnelStatus(catalog.Dir, p.Store.Dir, nodeID, snap.operation, snap.status)
+				if snap.operation == "running" || (snap.operation == "" && isProfileLocked(p.Store.Dir)) {
+					summaryActive++
 				}
 				view.ProfileSummaries = append(view.ProfileSummaries, profileSummary{
 					ID:           p.ID,
@@ -509,9 +502,24 @@ func (g *agentGUI) view() guiView {
 					Message:      snap.message,
 				})
 			}
+			view.ActiveCount = summaryActive
 		}
 	}
 	return view
+}
+
+func resolveDisplayTunnelStatus(catalogDir, profileDir, nodeID, operation string, local agent.TunnelStatus) agent.TunnelStatus {
+	if operation == "" && catalogDir != "" {
+		if diskStatus, ok := readRuntimeStatus(catalogDir, profileDir, nodeID); ok {
+			if isProfileLocked(profileDir) || local.UpdatedAt.IsZero() || diskStatus.UpdatedAt.After(local.UpdatedAt) {
+				return diskStatus
+			}
+		}
+	}
+	if local.Phase == "" {
+		local.Phase = agent.PhaseStopped
+	}
+	return local
 }
 
 // chooseGUIProfile opens the configured profile or the first available
@@ -731,7 +739,7 @@ func (g *agentGUI) apply(action string, settings guiSettings, token, node string
 			rt.message = explain(err)
 		} else {
 			clearRuntimeStatus(g.store.Dir)
-			rt.tracker.SetStopped(true)
+			rt.tracker = g.newTracker()
 			rt.message = "اعتبار محلی پاک شد. اکنون می‌توانید دستگاه را دوباره ثبت کنید."
 		}
 		g.message = rt.message
@@ -815,6 +823,12 @@ func (g *agentGUI) execute(profileID string, rt *profileRuntime, ctx context.Con
 		}
 		rt.message = "Agent متوقف شد."
 	} else {
+		if code == 0 && (args[0] == "enroll" || args[0] == "recover") {
+			// Replace the tracker cleanly so stale credential errors and disk
+			// persistence callbacks from a previous run cannot linger after
+			// successful enrollment or recovery.
+			rt.tracker = g.newTracker()
+		}
 		message := stdout.String()
 		if code != 0 {
 			message = stderr.String()

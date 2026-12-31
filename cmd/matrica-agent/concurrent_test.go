@@ -511,11 +511,174 @@ func TestGUIConcurrentTwoNodesIsolationRecoverAndCLILock(t *testing.T) {
 	}
 	probeBetaTraffic()
 
-	// 5. Clean exit stops Node B.
+	// 5. Recover Node A AFTER credential revocation and verify status & diagnostics
+	// clear immediately BEFORE reconnecting (no stale credential_revoked error or file).
+	revokeAlpha.Store(false)
+	postForm(url.Values{"action": {"recover"}, "current_profile": {pA.ID}, "control": {controlServer.URL}, "token": {"rec_alpha_recovery_2"}})
+	deadline = time.Now().Add(5 * time.Second)
+	for gui.view().Operation != "" && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if gui.statusFor(pA.ID).Phase != agent.PhaseStopped || gui.statusFor(pA.ID).ErrorCode != "" || gui.statusFor(pA.ID).ErrorMessage != "" {
+		t.Fatalf("Node A tracker kept stale error after recover: %+v", gui.statusFor(pA.ID))
+	}
+	afterRecoverView := gui.view()
+	if afterRecoverView.TunnelStatus.Phase != agent.PhaseStopped || afterRecoverView.TunnelStatus.ErrorCode != "" || afterRecoverView.TunnelStatus.ErrorMessage != "" {
+		t.Fatalf("Node A view kept stale error after recover: %+v", afterRecoverView.TunnelStatus)
+	}
+	if strings.Contains(afterRecoverView.DiagnosticReport, "credential_revoked") || strings.Contains(afterRecoverView.DiagnosticReport, "error_code:") {
+		t.Fatalf("DiagnosticReport kept stale error after recover:\n%s", afterRecoverView.DiagnosticReport)
+	}
+	if _, err := os.Stat(filepath.Join(pA.Store.Dir, runtimeStatusFile)); !os.IsNotExist(err) {
+		t.Fatalf("expected runtime-status.json removed after recover, stat err=%v", err)
+	}
+	for _, s := range afterRecoverView.ProfileSummaries {
+		if s.ID == pA.ID && (s.TunnelStatus.Phase != agent.PhaseStopped || s.TunnelStatus.ErrorCode != "") {
+			t.Fatalf("profile summary kept stale error after recover: %+v", s)
+		}
+	}
+	if bDisconnects.Load() != 0 {
+		t.Fatal("recovering Node A after revocation disconnected Node B")
+	}
+
+	// 6. Clean exit stops Node B.
 	postForm(url.Values{"action": {"exit"}, "current_profile": {pA.ID}})
 	gui.waitAll()
 	if gui.statusFor(pB.ID).Phase != agent.PhaseStopped {
 		t.Fatalf("exit did not stop Node B: %+v", gui.statusFor(pB.ID))
+	}
+}
+
+func TestCLIToGUIBusyShowsLiveCLIOwnerStatusImmediately(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	dir := t.TempDir()
+	catalog, err := profile.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := catalog.Create("CLI Owned", profile.Settings{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	expires := now.Add(time.Hour)
+	if err := p.Store.Save(credstore.Record{
+		NodeID: "node_cli_owner", CredentialID: "cred_cli_1", Secret: "dc_cli_secret_1",
+		IssuedAt: now, ExpiresAt: expires,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	connected := make(chan struct{}, 1)
+	gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/_matrica/agent/v1/tunnel" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("X-Matrica-Session-Expires-At", expires.UTC().Format(time.RFC3339))
+		w.Header().Set("X-Matrica-Tunnel-Id", "tun_cli_live")
+		socket, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"matrica-tunnel.v1"}})
+		if err != nil {
+			return
+		}
+		defer socket.CloseNow()
+		select {
+		case connected <- struct{}{}:
+		default:
+		}
+		_, _ = io.Copy(io.Discard, websocket.NetConn(ctx, socket, websocket.MessageBinary))
+	}))
+	defer gateway.Close()
+
+	cert := filepath.Join(dir, "gateway.pem")
+	if err := os.WriteFile(cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: gateway.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MATRICA_GATEWAY_CA_FILE", cert)
+	t.Setenv("MATRICA_OTLP_URL", "")
+
+	// Start CLI tunnel and wait until runtime-status.json reports connected.
+	cliCtx, stopCLI := context.WithCancel(ctx)
+	cliDone := make(chan int, 1)
+	go func() {
+		cliDone <- run(cliCtx, []string{"run", "--config-dir", dir, "--profile", p.ID, "--gateway", gateway.URL}, strings.NewReader(""), io.Discard, io.Discard, time.Now)
+	}()
+	defer func() {
+		stopCLI()
+		<-cliDone
+	}()
+
+	select {
+	case <-connected:
+	case <-ctx.Done():
+		t.Fatal("CLI tunnel did not connect")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, ok := readRuntimeStatus(catalog.Dir, p.Store.Dir, "node_cli_owner"); ok && st.Phase == agent.PhaseConnected && st.TunnelID == "tun_cli_live" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cliStatusBefore, ok := readRuntimeStatus(catalog.Dir, p.Store.Dir, "node_cli_owner")
+	if !ok || cliStatusBefore.Phase != agent.PhaseConnected {
+		t.Fatalf("CLI did not persist connected runtime status: ok=%v st=%+v", ok, cliStatusBefore)
+	}
+
+	// Attempt to start the SAME profile in GUI while CLI holds the lock,
+	// without waiting for any subsequent CLI status update.
+	gui := &agentGUI{ctx: ctx, runner: run, now: time.Now, catalog: &catalog, host: "127.0.0.1:8080", path: "/cli-gui/"}
+	gui.setProfile(p)
+	origin := "http://" + gui.host
+	form := url.Values{"action": {"start"}, "current_profile": {p.ID}, "gateway": {gateway.URL}}
+	req := httptest.NewRequest(http.MethodPost, origin+gui.path, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", origin)
+	rec := httptest.NewRecorder()
+	gui.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("GUI start POST returned %d", rec.Code)
+	}
+	if done := gui.pending(); done != nil {
+		<-done
+	}
+
+	// Immediately inspect GUI view & HTML BEFORE any further CLI update.
+	view := gui.view()
+	if !strings.Contains(view.Message, "در حال اجراست") {
+		t.Fatalf("expected duplicate-run error in operation message, got %q", view.Message)
+	}
+	if view.TunnelStatus.Phase != agent.PhaseConnected || view.TunnelStatus.TunnelID != "tun_cli_live" || view.TunnelStatus.ErrorCode != "" {
+		t.Fatalf("main view hid live CLI owner status: %+v", view.TunnelStatus)
+	}
+	if view.ActiveCount != 1 {
+		t.Fatalf("expected ActiveCount=1 for live CLI owner, got %d", view.ActiveCount)
+	}
+	var foundSummary bool
+	for _, s := range view.ProfileSummaries {
+		if s.ID == p.ID {
+			foundSummary = true
+			if s.TunnelStatus.Phase != agent.PhaseConnected || s.TunnelStatus.TunnelID != "tun_cli_live" || s.TunnelStatus.ErrorCode != "" {
+				t.Fatalf("profile list hid live CLI owner status: %+v", s.TunnelStatus)
+			}
+		}
+	}
+	if !foundSummary {
+		t.Fatal("profile missing from ProfileSummaries")
+	}
+
+	pageRec := httptest.NewRecorder()
+	gui.ServeHTTP(pageRec, httptest.NewRequest(http.MethodGet, origin+gui.path, nil))
+	page := pageRec.Body.String()
+	for _, want := range []string{"تونل تأیید شد", "tun_cli_live", "در حال اجراست"} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("GUI page missing %q after CLI->GUI busy attempt", want)
+		}
+	}
+	if strings.Contains(page, "identity_busy") {
+		t.Fatal("GUI page showed identity_busy instead of live CLI owner status")
 	}
 }
 

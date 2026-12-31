@@ -75,8 +75,16 @@ func acquireIdentityLock(catalogDir, profileDir, nodeID string) (func(), error) 
 	}, nil
 }
 
+func isProfileLocked(profileDir string) bool {
+	if profileDir == "" {
+		return false
+	}
+	locked, err := credstore.IsPathLocked(profileTunnelLockPath(profileDir))
+	return err == nil && locked
+}
+
 func isIdentityRunning(catalogDir, profileDir, nodeID string) bool {
-	if locked, err := credstore.IsPathLocked(profileTunnelLockPath(profileDir)); err == nil && locked {
+	if isProfileLocked(profileDir) {
 		return true
 	}
 	if nodeLock := nodeIdentityLockPath(catalogDir, nodeID); nodeLock != "" {
@@ -106,7 +114,7 @@ func clearRuntimeStatus(profileDir string) {
 }
 
 func readRuntimeStatus(catalogDir, profileDir, nodeID string) (agent.TunnelStatus, bool) {
-	running := isIdentityRunning(catalogDir, profileDir, nodeID)
+	running := isProfileLocked(profileDir)
 	data, err := os.ReadFile(filepath.Join(profileDir, runtimeStatusFile))
 	if err != nil {
 		if running {
