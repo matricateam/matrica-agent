@@ -98,6 +98,13 @@ func writeRuntimeStatus(profileDir string, st agent.TunnelStatus) {
 	_ = atomicfile.Write(filepath.Join(profileDir, runtimeStatusFile), append(data, '\n'), nil)
 }
 
+func clearRuntimeStatus(profileDir string) {
+	if profileDir == "" {
+		return
+	}
+	_ = os.Remove(filepath.Join(profileDir, runtimeStatusFile))
+}
+
 func readRuntimeStatus(catalogDir, profileDir, nodeID string) (agent.TunnelStatus, bool) {
 	running := isIdentityRunning(catalogDir, profileDir, nodeID)
 	data, err := os.ReadFile(filepath.Join(profileDir, runtimeStatusFile))

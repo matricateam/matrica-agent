@@ -168,6 +168,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		if rec, err = svc.Recover(ctx, token, *node); err != nil {
 			return fail(stderr, err)
 		}
+		clearRuntimeStatus(store.Dir)
 		fmt.Fprintf(stdout, "همان Node بازیابی شد. node_id=%s، اعتبار تازه تا %s معتبر است.\n", rec.NodeID, rec.ExpiresAt.UTC().Format(time.RFC3339))
 		return 0
 	case *approval != "":
@@ -192,6 +193,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			return fail(stderr, err)
 		}
 	}
+	clearRuntimeStatus(store.Dir)
 	fmt.Fprintf(stdout, "دستگاه ثبت شد. node_id=%s، اعتبار تا %s معتبر است.\n", rec.NodeID, rec.ExpiresAt.UTC().Format(time.RFC3339))
 	return 0
 }

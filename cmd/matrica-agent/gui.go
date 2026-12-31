@@ -97,7 +97,7 @@ type guiView struct {
 	TunnelLabel                                     string
 	DiagnosticReport                                string
 	ActiveCount                                     int
-	AnyBusy                                         bool
+	AutoRefresh                                     bool
 }
 
 type guiRunner func(context.Context, []string, io.Reader, io.Writer, io.Writer, func() time.Time) int
@@ -243,6 +243,14 @@ func runBrowserGUIWithActivate(ctx context.Context, args []string, stdout, stder
 		return fail(stderr, serveErr)
 	}
 	return 0
+}
+
+func parseLocalGUIURL(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "http://127.0.0.1:") {
+		return "", false
+	}
+	return trimmed, true
 }
 
 func openGUI(url string) {
@@ -419,14 +427,10 @@ func (g *agentGUI) view() guiView {
 		message   string
 	}, len(g.sessions))
 	activeCount := 0
-	anyBusy := false
 	for id, s := range g.sessions {
 		st := s.tracker.Snapshot()
 		if s.operation == "running" {
 			activeCount++
-		}
-		if s.operation == "enrolling" || s.operation == "stopping" || st.Phase == agent.PhaseConnecting || st.Phase == agent.PhaseRetrying {
-			anyBusy = true
 		}
 		sessionSnaps[id] = struct {
 			operation string
@@ -440,7 +444,8 @@ func (g *agentGUI) view() guiView {
 	view.ActiveServices = svcs.Active()
 	view.TunnelStatus = tracker.Snapshot()
 	view.ActiveCount = activeCount
-	view.AnyBusy = anyBusy
+	view.AutoRefresh = view.Operation == "enrolling" || view.Operation == "stopping" ||
+		view.TunnelStatus.Phase == agent.PhaseConnecting || view.TunnelStatus.Phase == agent.PhaseRetrying
 
 	record, err := store.Load()
 	switch {
@@ -602,8 +607,10 @@ func (g *agentGUI) manageProfile(action, expected, target, name string, localOnl
 			return
 		}
 		deletedID := g.profileID
+		deletedDir := g.store.Dir
 		err = g.catalog.Delete(deletedID)
 		if err == nil {
+			clearRuntimeStatus(deletedDir)
 			delete(g.sessions, deletedID)
 			p, err = chooseGUIProfile(*g.catalog, "")
 		}
@@ -723,6 +730,7 @@ func (g *agentGUI) apply(action string, settings guiSettings, token, node string
 		if err != nil {
 			rt.message = explain(err)
 		} else {
+			clearRuntimeStatus(g.store.Dir)
 			rt.tracker.SetStopped(true)
 			rt.message = "اعتبار محلی پاک شد. اکنون می‌توانید دستگاه را دوباره ثبت کنید."
 		}

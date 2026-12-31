@@ -110,16 +110,24 @@ func runProfile(args []string, stdout, stderr io.Writer) int {
 		if *id == "" || !*local {
 			return 2
 		}
+		p, resolveErr := catalog.Resolve(*id, false)
 		if err := catalog.ClearCredential(*id); err != nil {
 			return fail(stderr, err)
+		}
+		if resolveErr == nil && p.Store != nil {
+			clearRuntimeStatus(p.Store.Dir)
 		}
 	case "delete":
 		if *id == "" || !*local {
 			fmt.Fprintln(stderr, "حذف محلی به --profile ID و --local-only نیاز دارد. لغو دسترسی سرور از داشبورد انجام می‌شود.")
 			return 2
 		}
+		p, resolveErr := catalog.Resolve(*id, false)
 		if err := catalog.Delete(*id); err != nil {
 			return fail(stderr, err)
+		}
+		if resolveErr == nil && p.Store != nil {
+			clearRuntimeStatus(p.Store.Dir)
 		}
 	case "rollback":
 		if *target == "" {

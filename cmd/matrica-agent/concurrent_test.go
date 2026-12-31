@@ -63,6 +63,12 @@ func TestSecondGUILaunchActivatesFirst(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("second GUI launch returned %d: %s", code, err2.String())
 	}
+	if _, ok := parseLocalGUIURL(out2.String()); ok {
+		t.Fatalf("second GUI output must not parse as a local GUI URL: %q", out2.String())
+	}
+	if got, ok := parseLocalGUIURL(firstURL + "\n"); !ok || got != firstURL {
+		t.Fatalf("parseLocalGUIURL(%q) = (%q, %v), want (%q, true)", firstURL, got, ok, firstURL)
+	}
 	select {
 	case gotURL := <-activated:
 		if gotURL != firstURL {
@@ -510,5 +516,53 @@ func TestGUIConcurrentTwoNodesIsolationRecoverAndCLILock(t *testing.T) {
 	gui.waitAll()
 	if gui.statusFor(pB.ID).Phase != agent.PhaseStopped {
 		t.Fatalf("exit did not stop Node B: %+v", gui.statusFor(pB.ID))
+	}
+}
+
+func TestProfileResetClearsStaleRuntimeStatusAndAutoRefreshFollowsSelected(t *testing.T) {
+	dir := t.TempDir()
+	catalog, err := profile.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pA, err := catalog.Create("Alpha", profile.Settings{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pB, err := catalog.Create("Beta", profile.Settings{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRuntimeStatus(pA.Store.Dir, agent.TunnelStatus{
+		Phase:        agent.PhaseCredentialRevoked,
+		ErrorCode:    "credential_revoked",
+		ErrorMessage: "اعتبار لغو شده است",
+	})
+
+	// CLI profile reset clears stale runtime-status.json (used by Android & CLI).
+	var out, errOut bytes.Buffer
+	if code := run(context.Background(), []string{"profile", "reset", "--config-dir", dir, "--profile", pA.ID, "--local-only"}, strings.NewReader(""), &out, &errOut, time.Now); code != 0 {
+		t.Fatalf("profile reset failed (%d): %s", code, errOut.String())
+	}
+	if _, ok := readRuntimeStatus(catalog.Dir, pA.Store.Dir, ""); ok {
+		t.Fatal("profile reset left stale runtime-status.json on disk")
+	}
+
+	// Background profile retrying must NOT force meta-refresh on a different idle selected profile.
+	gui := &agentGUI{ctx: context.Background(), runner: run, now: time.Now, catalog: &catalog, host: "127.0.0.1:8080", path: "/r/"}
+	gui.setProfile(pA)
+	gui.mu.Lock()
+	rtA := gui.sessionLocked(pA.ID)
+	rtA.operation = "running"
+	rtA.tracker.SetTerminal(agent.PhaseRetrying, "gateway_unreachable", "retry")
+	gui.mu.Unlock()
+	if !gui.view().AutoRefresh {
+		t.Fatal("expected AutoRefresh=true when selected profile is retrying")
+	}
+	gui.mu.Lock()
+	gui.setProfile(pB)
+	gui.mu.Unlock()
+	if gui.view().AutoRefresh {
+		t.Fatal("expected AutoRefresh=false when selected profile is idle even if another profile is retrying")
 	}
 }
