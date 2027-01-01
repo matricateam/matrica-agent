@@ -143,15 +143,24 @@ type agentGUI struct {
 	primarySet  bool
 }
 
+type guiHooks struct {
+	onActivate func(string)
+	onReady    func(*agentGUI, string, context.CancelFunc)
+}
+
 func runGUI(ctx context.Context, args []string, stdout, stderr io.Writer, now func() time.Time) int {
 	return runBrowserGUI(ctx, args, stdout, stderr, now, run)
 }
 
 func runBrowserGUI(ctx context.Context, args []string, stdout, stderr io.Writer, now func() time.Time, runner guiRunner) int {
-	return runBrowserGUIWithActivate(ctx, args, stdout, stderr, now, runner, nil)
+	return runBrowserGUIWithHooks(ctx, args, stdout, stderr, now, runner, guiHooks{})
 }
 
 func runBrowserGUIWithActivate(ctx context.Context, args []string, stdout, stderr io.Writer, now func() time.Time, runner guiRunner, onActivate func(string)) int {
+	return runBrowserGUIWithHooks(ctx, args, stdout, stderr, now, runner, guiHooks{onActivate: onActivate})
+}
+
+func runBrowserGUIWithHooks(ctx context.Context, args []string, stdout, stderr io.Writer, now func() time.Time, runner guiRunner, hooks guiHooks) int {
 	flags := flag.NewFlagSet("matrica-agent gui", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	var settings guiSettings
@@ -179,8 +188,8 @@ func runBrowserGUIWithActivate(ctx context.Context, args []string, stdout, stder
 	var activeURL atomic.Value
 	releaseInstance, activated, err := acquireGUIInstance(catalog.Dir, func() {
 		u, _ := activeURL.Load().(string)
-		if onActivate != nil {
-			onActivate(u)
+		if hooks.onActivate != nil {
+			hooks.onActivate(u)
 			return
 		}
 		if u != "" && !*noBrowser {
@@ -232,6 +241,9 @@ func runBrowserGUIWithActivate(ctx context.Context, args []string, stdout, stder
 	finished := make(chan error, 1)
 	go func() { finished <- server.Serve(listener) }()
 	fmt.Fprintln(stdout, url)
+	if hooks.onReady != nil {
+		hooks.onReady(gui, url, cancel)
+	}
 	if !*noBrowser {
 		openGUI(url)
 	}

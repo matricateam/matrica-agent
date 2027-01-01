@@ -10,19 +10,109 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/lxn/walk"
 	"github.com/matricateam/matrica-agent/internal/credstore"
 )
 
+func TestAllowedDesktopRequest(t *testing.T) {
+	base := "http://127.0.0.1:43210/0123456789abcdef/"
+	allowed := []string{
+		base,
+		base + "estedad.ttf",
+		base + "font-license.txt",
+	}
+	for _, u := range allowed {
+		if !isAllowedDesktopRequest(base, u) {
+			t.Errorf("expected allowed URL %q", u)
+		}
+	}
+	blocked := []string{
+		"",
+		"https://example.com/",
+		"http://127.0.0.1:43210/",
+		"http://127.0.0.1:43210/favicon.ico",
+		"http://127.0.0.1:43210/other/",
+		"http://127.0.0.1:43211/0123456789abcdef/",
+		"http://localhost:43210/0123456789abcdef/",
+		base + "?extra=1",
+		base + "../secret",
+		base + "estedad.ttf?v=1",
+		"https://127.0.0.1:43210/0123456789abcdef/",
+		"javascript:alert(1)",
+	}
+	for _, u := range blocked {
+		if isAllowedDesktopRequest(base, u) {
+			t.Errorf("expected blocked URL %q", u)
+		}
+	}
+}
+
+func TestTrayIconAndTooltip(t *testing.T) {
+	icon, owned := createMatricaHICON()
+	if icon == 0 {
+		t.Fatal("createMatricaHICON returned 0")
+	}
+	if owned {
+		_, _, _ = procDestroyIcon.Call(icon)
+	}
+
+	tip := formatTrayTooltip(desktopTitle, guiView{
+		Operation:   "enrolling",
+		PairingCode: "ABCD-1234",
+		ActiveCount: 1,
+	})
+	if !strings.Contains(tip, "منتظر تأیید کد تطبیق") || !strings.Contains(tip, "فعال: 1") {
+		t.Fatalf("unexpected pairing tooltip: %q", tip)
+	}
+
+	var buf [128]uint16
+	copyUTF16Fixed(buf[:], strings.Repeat("آ", 200))
+	if buf[len(buf)-1] != 0 {
+		t.Fatal("copyUTF16Fixed did not null-terminate truncated string")
+	}
+}
+
+func TestDesktopFallbackExitDisconnectsTunnel(t *testing.T) {
+	origDetect := detectWebView2
+	origOpen := openDesktopBrowser
+	var openedURL atomic.Value
+	detectWebView2 = func() (string, error) { return "", nil }
+	openDesktopBrowser = func(u string) { openedURL.Store(u) }
+	t.Cleanup(func() {
+		detectWebView2 = origDetect
+		openDesktopBrowser = origOpen
+	})
+
+	runDesktopExitTunnelTest(t, false, func(h desktopTestHandle) {
+		if h.WebView {
+			t.Error("expected fallback mode without WebView2")
+		}
+		got, _ := openedURL.Load().(string)
+		if got != h.URL {
+			t.Errorf("fallback browser URL = %q, want %q", got, h.URL)
+		}
+	})
+}
+
 func TestDesktopExitDisconnectsTunnel(t *testing.T) {
 	if os.Getenv("MATRICA_TEST_DESKTOP_WINDOW") != "1" {
-		t.Skip("requires a Windows desktop and the embedded application manifest")
+		t.Skip("requires a Windows desktop session with Edge WebView2 Runtime")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	runDesktopExitTunnelTest(t, true, func(h desktopTestHandle) {
+		if !h.WebView {
+			t.Error("expected embedded Edge WebView2 window")
+		}
+	})
+}
+
+func runDesktopExitTunnelTest(t *testing.T, expectWebView bool, check func(desktopTestHandle)) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	expires := time.Now().Add(time.Hour)
 	store := &credstore.Store{Dir: t.TempDir()}
@@ -62,16 +152,32 @@ func TestDesktopExitDisconnectsTunnel(t *testing.T) {
 	t.Setenv("MATRICA_GATEWAY_URL", gateway.URL)
 	t.Setenv("MATRICA_GATEWAY_CA_FILE", cert)
 	t.Setenv("MATRICA_OTLP_URL", "")
-	code := runDesktopWindow([]string{"--config-dir", store.Dir}, func(window *walk.MainWindow, start, _, exit func()) {
-		window.Synchronize(start)
-		go func() {
-			select {
-			case <-connected:
-			case <-ctx.Done():
-				t.Error("desktop Start did not connect")
+
+	code := runDesktopWindow([]string{"--config-dir", store.Dir}, func(h desktopTestHandle) {
+		if check != nil {
+			check(h)
+		}
+		resp, err := http.Get(h.URL)
+		if err != nil {
+			t.Errorf("GET desktop local GUI failed: %v", err)
+		} else {
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `dir="rtl"`) || !strings.Contains(string(body), "Estedad") {
+				t.Errorf("unexpected desktop GUI HTML response: status=%d", resp.StatusCode)
 			}
-			window.Synchronize(exit)
-		}()
+		}
+		h.Start()
+		select {
+		case <-connected:
+		case <-ctx.Done():
+			t.Error("desktop Start did not connect")
+		}
+		if expectWebView {
+			// Give WebView2 a brief moment to complete initial render before closing.
+			time.Sleep(300 * time.Millisecond)
+		}
+		h.Exit()
 	})
 	if code != 0 {
 		t.Fatalf("desktop Exit returned %d", code)
