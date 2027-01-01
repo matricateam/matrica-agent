@@ -101,7 +101,7 @@ func (s *Store) Load() (Record, error) {
 }
 
 func (s *Store) load() (Record, protectedRecord, error) {
-	data, err := os.ReadFile(s.Path())
+	data, err := atomicfile.Read(s.Path())
 	if errors.Is(err, os.ErrNotExist) {
 		return Record{}, protectedRecord{}, ErrNotFound
 	}
@@ -133,7 +133,7 @@ func (s *Store) load() (Record, protectedRecord, error) {
 // MigrationID reads the legacy profile marker from the same atomic record
 // as its credential. It does not decrypt the credential.
 func (s *Store) MigrationID() (string, error) {
-	data, err := os.ReadFile(s.Path())
+	data, err := atomicfile.Read(s.Path())
 	if errors.Is(err, os.ErrNotExist) {
 		return "", nil
 	}

@@ -38,6 +38,9 @@
     .profile-table { width: 100%; border-collapse: collapse; margin-bottom: .75rem; font-size: .94rem; }
     .profile-table th, .profile-table td { text-align: right; padding: .5rem .55rem; border-bottom: 1px solid #e5eeea; vertical-align: middle; }
     .profile-table tr.selected { background: #f4faf7; }
+    .pairing-card { border-color: #6ab596; background: #f4faf7; }
+    .pairing-code { margin: .85rem 0; padding: .9rem 1rem; text-align: center; background: #fff; border: 1px dashed #6ab596; border-radius: 10px; font-size: 1.7rem; font-weight: 700; letter-spacing: .2em; color: #14533c; user-select: all; }
+    .hint { margin: .45rem 0 0; font-size: .9rem; color: #47625b; }
     pre.diag { direction: ltr; text-align: left; background: #f6faf8; border: 1px solid #d5e0dc; border-radius: 8px; padding: .85rem; overflow-x: auto; font-size: .85rem; line-height: 1.5; margin: .75rem 0 0; }
   </style>
 </head>
@@ -90,6 +93,24 @@
     </details>
     <a class="refresh" href="{{.Path}}">به‌روزرسانی وضعیت</a>
   </section>
+
+  {{if .PairingCode}}
+  <section class="pairing-card" aria-labelledby="pairing">
+    <h2 id="pairing">کد تطبیق دستگاه (تأیید در داشبورد)</h2>
+    <p>این کد را در داشبورد ماتریکا وارد و تأیید کنید تا دستگاه بدون نیاز به توکن به‌طور خودکار ثبت شود:</p>
+    <div class="pairing-code" dir="ltr"><code>{{.PairingCode}}</code></div>
+    <dl>
+      {{if .PairingExpiresAt}}<dt>مهلت تأیید</dt><dd><code>{{formatTime .PairingExpiresAt}}</code></dd>{{end}}
+      <dt>وضعیت</dt><dd>منتظر تأیید در داشبورد…</dd>
+    </dl>
+    <form method="post" action="{{.Path}}" autocomplete="off">
+      <input type="hidden" name="current_profile" value="{{.ProfileID}}">
+      <div class="actions">
+        <button name="action" value="cancel-enroll">لغو ثبت با کد تطبیق</button>
+      </div>
+    </form>
+  </section>
+  {{end}}
 
   {{if .TunnelStatus.Services}}
   <section aria-labelledby="service-health">
@@ -202,7 +223,7 @@
       <h2 id="enroll">ثبت یا بازیابی دستگاه</h2>
       <label for="control">نشانی Control Plane</label>
       <input id="control" name="control" dir="ltr" value="{{.Control}}" placeholder="https://control.example.test">
-      <label for="token">توکن ثبت یا بازیابی</label>
+      <label for="token">توکن ثبت یا بازیابی (برای ثبت با کد تطبیق لازم نیست)</label>
       <input id="token" name="token" type="password" dir="ltr" autocomplete="new-password">
       {{if not .Node}}
       <label for="node">شناسهٔ دستگاه برای بازیابی (در صورت نبود اعتبار قبلی)</label>
@@ -211,10 +232,13 @@
       {{if .Node}}<p>این دستگاه ثبت شده است. برای دریافت اعتبار تازه از «بازیابی» استفاده کنید.</p>{{end}}
       <div class="actions">
         <button name="action" value="enroll" {{if or .Operation .Node}}disabled{{end}}>ثبت با توکن</button>
+        <button class="primary" name="action" value="enroll-headless" {{if or .Operation .Node}}disabled{{end}}>ثبت با کد تطبیق</button>
+        {{if eq .Operation "enrolling"}}<button name="action" value="cancel-enroll">لغو ثبت</button>{{end}}
         {{if .ProfileID}}<button name="action" value="save-profile" {{if .Operation}}disabled{{end}}>ذخیرهٔ تنظیمات پروفایل</button>{{end}}
         <button name="action" value="recover" {{if .Operation}}disabled{{end}}>بازیابی</button>
         {{if .Node}}<button name="action" value="reset" {{if .Operation}}disabled{{end}}>پاک کردن اعتبار محلی (ثبت جدید)</button>{{end}}
       </div>
+      {{if not .Node}}<p class="hint">در روش «ثبت با کد تطبیق» کافی است نشانی Control Plane را وارد کنید و کد نمایش‌داده‌شده را در داشبورد تأیید نمایید.</p>{{end}}
       {{if .Node}}<p class="message">این دستگاه ثبت شده است. برای اعتبار تازه از «بازیابی»، یا پس از حذف در پنل از «پاک کردن اعتبار محلی» استفاده کنید.</p>{{end}}
     </section>
     <div class="actions">

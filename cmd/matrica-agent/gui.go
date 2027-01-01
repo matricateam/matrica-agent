@@ -90,6 +90,8 @@ type guiView struct {
 	ActiveServices []agent.LocalRequest
 	guiSettings
 	Path, Dir, Node, Credential, Operation, Message string
+	PairingCode                                     string
+	PairingExpiresAt                                *time.Time
 	ProfileID, ProfileName                          string
 	Profiles                                        []profile.Profile
 	ProfileSummaries                                []profileSummary
@@ -105,14 +107,17 @@ type guiRunner func(context.Context, []string, io.Reader, io.Writer, io.Writer, 
 type servicesKey struct{}
 type statusKey struct{}
 type statusPersistKey struct{}
+type pairingKey struct{}
 
 type profileRuntime struct {
-	services  *agent.LocalServices
-	tracker   *agent.StatusTracker
-	operation string
-	message   string
-	stop      context.CancelFunc
-	done      chan struct{}
+	services         *agent.LocalServices
+	tracker          *agent.StatusTracker
+	operation        string
+	message          string
+	pairingCode      string
+	pairingExpiresAt *time.Time
+	stop             context.CancelFunc
+	done             chan struct{}
 }
 
 type agentGUI struct {
@@ -318,6 +323,14 @@ func (g *agentGUI) servicesFor(profileID string) *agent.LocalServices {
 	return g.sessionLocked(profileID).services
 }
 
+func (g *agentGUI) setMessage(msg string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	rt := g.sessionLocked(g.profileID)
+	rt.message = msg
+	g.message = msg
+}
+
 func (g *agentGUI) statusFor(profileID string) agent.TunnelStatus {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -410,14 +423,21 @@ func (g *agentGUI) view() guiView {
 	if msg == "" {
 		msg = g.message
 	}
+	var pairingExpires *time.Time
+	if rt.pairingExpiresAt != nil && !rt.pairingExpiresAt.IsZero() {
+		exp := *rt.pairingExpiresAt
+		pairingExpires = &exp
+	}
 	view := guiView{
-		guiSettings: g.settings,
-		Path:        g.path,
-		Dir:         g.store.Dir,
-		ProfileID:   g.profileID,
-		ProfileName: g.profileName,
-		Operation:   rt.operation,
-		Message:     msg,
+		guiSettings:      g.settings,
+		Path:             g.path,
+		Dir:              g.store.Dir,
+		ProfileID:        g.profileID,
+		ProfileName:      g.profileName,
+		Operation:        rt.operation,
+		Message:          msg,
+		PairingCode:      rt.pairingCode,
+		PairingExpiresAt: pairingExpires,
 	}
 	svcs := rt.services
 	tracker := rt.tracker
@@ -684,7 +704,7 @@ func (g *agentGUI) act(r *http.Request) bool {
 
 func (g *agentGUI) apply(action string, settings guiSettings, token, node string, expected *string) bool {
 	switch action {
-	case "start", "stop", "enroll", "recover", "reset", "exit":
+	case "start", "stop", "enroll", "enroll-headless", "cancel-enroll", "recover", "reset", "exit":
 	default:
 		return false
 	}
@@ -713,8 +733,19 @@ func (g *agentGUI) apply(action string, settings guiSettings, token, node string
 	}
 	rt := g.sessionLocked(g.profileID)
 	if action == "stop" {
-		if rt.stop != nil {
+		if rt.operation == "running" && rt.stop != nil {
 			rt.operation = "stopping"
+			rt.stop()
+			g.syncSelectedLocked()
+		}
+		return true
+	}
+	if action == "cancel-enroll" {
+		if rt.operation == "enrolling" && rt.stop != nil {
+			rt.operation = "stopping"
+			rt.pairingCode = ""
+			rt.pairingExpiresAt = nil
+			rt.message = "در حال لغو ثبت…"
 			rt.stop()
 			g.syncSelectedLocked()
 		}
@@ -727,6 +758,8 @@ func (g *agentGUI) apply(action string, settings guiSettings, token, node string
 	settings.Gateway = strings.TrimSpace(settings.Gateway)
 	settings.Resources = strings.TrimSpace(settings.Resources)
 	rt.message = ""
+	rt.pairingCode = ""
+	rt.pairingExpiresAt = nil
 	g.message = ""
 	if action == "reset" {
 		var err error
@@ -750,7 +783,14 @@ func (g *agentGUI) apply(action string, settings guiSettings, token, node string
 		g.message = rt.message
 		return true
 	}
-	if action != "start" {
+	if action == "enroll-headless" {
+		if settings.Control == "" {
+			rt.message = "نشانی Control Plane را وارد کنید."
+			g.message = rt.message
+			return true
+		}
+		token = ""
+	} else if action != "start" {
 		cleanToken, ok := sanitizeToken(token)
 		if settings.Control == "" || !ok {
 			rt.message = "نشانی Control و توکن یک‌خطی را وارد کنید."
@@ -793,6 +833,17 @@ func (g *agentGUI) apply(action string, settings guiSettings, token, node string
 		go g.execute(targetID, rt, ctx, cancel, args, "")
 		return true
 	}
+	if action == "enroll-headless" {
+		args := append(g.commandArgs("enroll", targetID, targetStore), "--approval", "headless", "--control", settings.Control)
+		ctx, cancel := context.WithCancel(g.ctx)
+		rt.operation = "enrolling"
+		rt.stop = cancel
+		rt.message = "در حال دریافت کد تطبیق از Control Plane…"
+		rt.done = make(chan struct{})
+		g.syncSelectedLocked()
+		go g.execute(targetID, rt, ctx, cancel, args, "")
+		return true
+	}
 	args := append(g.commandArgs(action, targetID, targetStore), "--control", settings.Control)
 	if action == "recover" {
 		args = append(args, "--node", strings.TrimSpace(node))
@@ -808,8 +859,28 @@ func (g *agentGUI) apply(action string, settings guiSettings, token, node string
 
 func (g *agentGUI) execute(profileID string, rt *profileRuntime, ctx context.Context, cancel context.CancelFunc, args []string, token string) {
 	var stdout, stderr bytes.Buffer
+	headless := argsHasApprovalHeadless(args)
 	runCtx := context.WithValue(ctx, servicesKey{}, rt.services)
 	runCtx = context.WithValue(runCtx, statusKey{}, rt.tracker)
+	if headless {
+		runCtx = context.WithValue(runCtx, pairingKey{}, func(code string, expiresAt time.Time) {
+			g.mu.Lock()
+			if rt.operation == "enrolling" {
+				rt.pairingCode = code
+				if !expiresAt.IsZero() {
+					exp := expiresAt.UTC()
+					rt.pairingExpiresAt = &exp
+				} else {
+					rt.pairingExpiresAt = nil
+				}
+				rt.message = "کد تطبیق را در داشبورد وارد و تأیید کنید. منتظر تأیید هستیم…"
+				if g.profileID == profileID {
+					g.message = rt.message
+				}
+			}
+			g.mu.Unlock()
+		})
+	}
 	code := g.runner(runCtx, args, strings.NewReader(token+"\n"), &stdout, &stderr, g.now)
 	cancel()
 	g.mu.Lock()
@@ -817,6 +888,8 @@ func (g *agentGUI) execute(profileID string, rt *profileRuntime, ctx context.Con
 	done := rt.done
 	rt.done = nil
 	rt.operation, rt.stop = "", nil
+	rt.pairingCode = ""
+	rt.pairingExpiresAt = nil
 	if code == 0 && args[0] == "run" {
 		if rt.tracker.Snapshot().Phase != agent.PhaseStopped {
 			rt.tracker.SetStopped(true)
@@ -832,6 +905,8 @@ func (g *agentGUI) execute(profileID string, rt *profileRuntime, ctx context.Con
 		message := stdout.String()
 		if code != 0 {
 			message = stderr.String()
+		} else if headless {
+			message = lastNonEmptyLine(message)
 		}
 		if token != "" {
 			message = strings.ReplaceAll(message, token, "•••")
@@ -845,6 +920,31 @@ func (g *agentGUI) execute(profileID string, rt *profileRuntime, ctx context.Con
 	if done != nil {
 		close(done)
 	}
+}
+
+func argsHasApprovalHeadless(args []string) bool {
+	if len(args) == 0 || args[0] != "enroll" {
+		return false
+	}
+	for i := 1; i < len(args); i++ {
+		if args[i] == "--approval=headless" {
+			return true
+		}
+		if args[i] == "--approval" && i+1 < len(args) && args[i+1] == "headless" {
+			return true
+		}
+	}
+	return false
+}
+
+func lastNonEmptyLine(s string) string {
+	lines := strings.Split(s, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if line := strings.TrimSpace(lines[i]); line != "" {
+			return line
+		}
+	}
+	return strings.TrimSpace(s)
 }
 
 func (g *agentGUI) stopAll() {

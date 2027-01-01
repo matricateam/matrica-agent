@@ -173,6 +173,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return 0
 	case *approval != "":
 		show := func(p control.Pending) {
+			if notify, ok := ctx.Value(pairingKey{}).(func(string, time.Time)); ok && notify != nil {
+				notify(p.PairingCode, p.ExpiresAt)
+			}
 			fmt.Fprintf(stdout, "کد تطبیق: %s\nاین کد را در داشبورد تأیید کنید. مهلت تا %s است.\n", p.PairingCode, p.ExpiresAt.UTC().Format(time.RFC3339))
 			if *approval == enroll.ModeHeadless {
 				fmt.Fprintln(stdout, "منتظر تأیید هستیم…")

@@ -578,3 +578,329 @@ func TestGUILocalServicePersianDisplayRetryApproveAndReject(t *testing.T) {
 		t.Fatal("the selected profile did not save only the approved service")
 	}
 }
+
+func TestGUIHeadlessPairingApprovalFlow(t *testing.T) {
+	const (
+		enrollmentID = "enr_headless_gui_1"
+		pairingCode  = "ECRZ-VFDV"
+		claimProof   = "claim_gui_secret_proof"
+		secret       = "dc_gui_headless_secret"
+	)
+	now := time.Now().UTC().Truncate(time.Second)
+	expires := now.Add(10 * time.Minute)
+	approveCh := make(chan struct{})
+	sseConnected := make(chan struct{}, 1)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/agent/v1/enrollments":
+			var req struct {
+				Mode string `json:"mode"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Mode != "headless" {
+				t.Errorf("unexpected start request: mode=%q err=%v", req.Mode, err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprintf(w, `{"enrollment_id":%q,"pairing_code":%q,"claim_proof":%q,"expires_at":%q}`,
+				enrollmentID, pairingCode, claimProof, expires.Format(time.RFC3339))
+		case r.Method == http.MethodGet && r.URL.Path == "/agent/v1/enrollments/"+enrollmentID+"/events":
+			if r.Header.Get("Authorization") != "Bearer "+claimProof {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			_, _ = fmt.Fprintf(w, "id: 1\nevent: enrollment.status\ndata: {\"enrollment_id\":%q,\"status\":\"pending\",\"expires_at\":%q}\n\n",
+				enrollmentID, expires.Format(time.RFC3339))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case sseConnected <- struct{}{}:
+			default:
+			}
+			select {
+			case <-approveCh:
+				_, _ = fmt.Fprintf(w, "id: 2\nevent: enrollment.status\ndata: {\"enrollment_id\":%q,\"status\":\"approved\",\"expires_at\":%q}\n\n",
+					enrollmentID, expires.Format(time.RFC3339))
+				if flusher != nil {
+					flusher.Flush()
+				}
+			case <-r.Context().Done():
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/agent/v1/enrollments/"+enrollmentID+"/claim":
+			if r.Header.Get("Authorization") != "Bearer "+claimProof {
+				t.Errorf("unexpected claim Authorization header: %q", r.Header.Get("Authorization"))
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprintf(w, `{"node_id":"node_headless_gui","credential_id":"cred_headless_gui","credential_secret":%q,"issued_at":%q,"expires_at":%q}`,
+				secret, now.Format(time.RFC3339), now.Add(72*time.Hour).Format(time.RFC3339))
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	catalog, err := profile.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := catalog.Create("Headless", profile.Settings{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	gui := &agentGUI{ctx: ctx, runner: run, now: time.Now, catalog: &catalog, host: "127.0.0.1:8080", path: "/test-key/"}
+	gui.setProfile(p)
+	origin := "http://" + gui.host
+
+	postForm := func(values url.Values) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, origin+gui.path, strings.NewReader(values.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.Header.Set("Origin", origin)
+		w := httptest.NewRecorder()
+		gui.ServeHTTP(w, r)
+		return w
+	}
+	getPage := func() *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		gui.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+gui.path, nil))
+		return w
+	}
+
+	// Empty Control URL must be rejected locally without mutating profile settings.
+	if w := postForm(url.Values{"action": {"enroll-headless"}, "current_profile": {p.ID}}); w.Code != http.StatusSeeOther {
+		t.Fatalf("empty control response = %d", w.Code)
+	}
+	if !strings.Contains(gui.view().Message, "Control Plane") {
+		t.Fatalf("expected missing control URL error, got %q", gui.view().Message)
+	}
+
+	// Start headless pairing without supplying any enrollment token.
+	if w := postForm(url.Values{"action": {"enroll-headless"}, "current_profile": {p.ID}, "control": {server.URL}}); w.Code != http.StatusSeeOther {
+		t.Fatalf("enroll-headless response = %d", w.Code)
+	}
+
+	select {
+	case <-sseConnected:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for headless SSE stream")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for gui.view().PairingCode == "" && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	pendingPage := getPage()
+	body := pendingPage.Body.String()
+	for _, want := range []string{
+		`<code>` + pairingCode + `</code>`,
+		expires.Format(time.RFC3339),
+		`<meta http-equiv="refresh" content="2">`,
+		`value="cancel-enroll"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("pending page missing %q", want)
+		}
+	}
+	if strings.Contains(body, claimProof) || strings.Contains(body, secret) {
+		t.Fatal("pending page leaked sensitive enrollment proof or secret")
+	}
+
+	// Approve in Dashboard; Agent claims credential automatically via SSE.
+	close(approveCh)
+	if done := gui.pending(); done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatal("headless enrollment did not finish after approval")
+		}
+	}
+
+	donePage := getPage()
+	doneBody := donePage.Body.String()
+	if donePage.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store, got %q", donePage.Header().Get("Cache-Control"))
+	}
+	if !strings.Contains(doneBody, "<code>node_headless_gui</code>") {
+		t.Fatalf("completed page did not show enrolled node_id; message=%q", gui.view().Message)
+	}
+	if strings.Contains(doneBody, pairingCode) || strings.Contains(doneBody, claimProof) || strings.Contains(doneBody, secret) {
+		t.Fatal("completed page kept pairing code or leaked sensitive values")
+	}
+	if strings.Contains(gui.view().Message, pairingCode) {
+		t.Fatalf("final status message kept stale pairing banner: %q", gui.view().Message)
+	}
+	rec, err := p.Store.Load()
+	if err != nil || rec.NodeID != "node_headless_gui" || rec.CredentialID != "cred_headless_gui" {
+		t.Fatalf("saved credential mismatch: rec=%+v err=%v", rec, err)
+	}
+}
+
+func TestGUIHeadlessPairingCancelAndProfileIsolation(t *testing.T) {
+	const (
+		enrollmentID = "enr_headless_cancel_1"
+		pairingCode  = "K7M2-P9Q4"
+		claimProof   = "claim_cancel_secret_proof"
+	)
+	expires := time.Now().UTC().Add(10 * time.Minute).Truncate(time.Second)
+	sseConnected := make(chan struct{}, 1)
+	sseCanceled := make(chan struct{}, 1)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/agent/v1/enrollments":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprintf(w, `{"enrollment_id":%q,"pairing_code":%q,"claim_proof":%q,"expires_at":%q}`,
+				enrollmentID, pairingCode, claimProof, expires.Format(time.RFC3339))
+		case r.Method == http.MethodGet && r.URL.Path == "/agent/v1/enrollments/"+enrollmentID+"/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if flusher, ok := w.(http.Flusher); ok {
+				_, _ = fmt.Fprintf(w, "id: 1\nevent: enrollment.status\ndata: {\"enrollment_id\":%q,\"status\":\"pending\",\"expires_at\":%q}\n\n",
+					enrollmentID, expires.Format(time.RFC3339))
+				flusher.Flush()
+			}
+			select {
+			case sseConnected <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+			select {
+			case sseCanceled <- struct{}{}:
+			default:
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	catalog, err := profile.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pA, err := catalog.Create("Alpha", profile.Settings{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pB, err := catalog.Create("Beta", profile.Settings{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	gui := &agentGUI{ctx: ctx, runner: run, now: time.Now, catalog: &catalog, host: "127.0.0.1:8080", path: "/test-key/"}
+	gui.setProfile(pA)
+
+	if !gui.apply("enroll-headless", guiSettings{Control: server.URL}, "", "", &pA.ID) {
+		t.Fatal("enroll-headless action was rejected")
+	}
+	select {
+	case <-sseConnected:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for SSE connection")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for gui.view().PairingCode == "" && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := gui.view().PairingCode; got != pairingCode {
+		t.Fatalf("profile A pairing code = %q, want %q", got, pairingCode)
+	}
+
+	// Switching to Profile B must isolate pairing state.
+	gui.manageProfile("select-profile", pA.ID, pB.ID, "", false, guiSettings{})
+	viewB := gui.view()
+	if viewB.ProfileID != pB.ID || viewB.PairingCode != "" || viewB.Operation != "" {
+		t.Fatalf("profile B leaked pairing state: %+v", viewB)
+	}
+
+	// Switching back to Profile A preserves live pairing code and allows canceling.
+	gui.manageProfile("select-profile", pB.ID, pA.ID, "", false, guiSettings{})
+	if got := gui.view().PairingCode; got != pairingCode {
+		t.Fatalf("profile A lost pairing code after switch: got %q", got)
+	}
+	if !gui.apply("cancel-enroll", guiSettings{}, "", "", &pA.ID) {
+		t.Fatal("cancel-enroll action was rejected")
+	}
+	select {
+	case <-sseCanceled:
+	case <-ctx.Done():
+		t.Fatal("canceling headless enrollment did not cancel SSE stream")
+	}
+	if done := gui.pending(); done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatal("headless enrollment goroutine did not exit after cancel")
+		}
+	}
+	viewA := gui.view()
+	if viewA.Operation != "" || viewA.PairingCode != "" || viewA.PairingExpiresAt != nil {
+		t.Fatalf("stale pairing state remained after cancel: %+v", viewA)
+	}
+	if _, err := pA.Store.Load(); err != credstore.ErrNotFound {
+		t.Fatalf("canceled enrollment should not save credential, got err=%v", err)
+	}
+}
+
+func TestGUIHeadlessPairingExpiredResetsState(t *testing.T) {
+	const (
+		enrollmentID = "enr_headless_exp_1"
+		pairingCode  = "WXYZ-2345"
+		claimProof   = "claim_exp_secret_proof"
+	)
+	expires := time.Now().UTC().Add(5 * time.Minute).Truncate(time.Second)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/agent/v1/enrollments":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprintf(w, `{"enrollment_id":%q,"pairing_code":%q,"claim_proof":%q,"expires_at":%q}`,
+				enrollmentID, pairingCode, claimProof, expires.Format(time.RFC3339))
+		case r.Method == http.MethodGet && r.URL.Path == "/agent/v1/enrollments/"+enrollmentID+"/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w, "id: 1\nevent: enrollment.status\ndata: {\"enrollment_id\":%q,\"status\":\"expired\",\"expires_at\":%q}\n\n",
+				enrollmentID, expires.Format(time.RFC3339))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	gui := &agentGUI{ctx: ctx, runner: run, now: time.Now, store: &credstore.Store{Dir: t.TempDir()}, host: "127.0.0.1:8080", path: "/test-key/"}
+	if !gui.apply("enroll-headless", guiSettings{Control: server.URL}, "", "", nil) {
+		t.Fatal("enroll-headless action was rejected")
+	}
+	if done := gui.pending(); done != nil {
+		<-done
+	}
+	view := gui.view()
+	if view.Operation != "" || view.PairingCode != "" || view.PairingExpiresAt != nil {
+		t.Fatalf("expired pairing did not reset state: %+v", view)
+	}
+	if view.Message == "" || strings.Contains(view.Message, claimProof) {
+		t.Fatalf("unexpected error message on expiry: %q", view.Message)
+	}
+}
