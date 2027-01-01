@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -52,6 +54,9 @@ func sanitizeToken(raw string) (string, bool) {
 
 //go:embed gui.html
 var guiHTML string
+
+//go:embed gui.js
+var guiJS []byte
 
 //go:embed estedad.ttf
 var guiFont []byte
@@ -100,6 +105,7 @@ type guiView struct {
 	DiagnosticReport                                string
 	ActiveCount                                     int
 	AutoRefresh                                     bool
+	StateHash                                       string
 }
 
 type guiRunner func(context.Context, []string, io.Reader, io.Writer, io.Writer, func() time.Time) int
@@ -143,15 +149,24 @@ type agentGUI struct {
 	primarySet  bool
 }
 
+type guiHooks struct {
+	onActivate func(string)
+	onReady    func(*agentGUI, string, context.CancelFunc)
+}
+
 func runGUI(ctx context.Context, args []string, stdout, stderr io.Writer, now func() time.Time) int {
 	return runBrowserGUI(ctx, args, stdout, stderr, now, run)
 }
 
 func runBrowserGUI(ctx context.Context, args []string, stdout, stderr io.Writer, now func() time.Time, runner guiRunner) int {
-	return runBrowserGUIWithActivate(ctx, args, stdout, stderr, now, runner, nil)
+	return runBrowserGUIWithHooks(ctx, args, stdout, stderr, now, runner, guiHooks{})
 }
 
 func runBrowserGUIWithActivate(ctx context.Context, args []string, stdout, stderr io.Writer, now func() time.Time, runner guiRunner, onActivate func(string)) int {
+	return runBrowserGUIWithHooks(ctx, args, stdout, stderr, now, runner, guiHooks{onActivate: onActivate})
+}
+
+func runBrowserGUIWithHooks(ctx context.Context, args []string, stdout, stderr io.Writer, now func() time.Time, runner guiRunner, hooks guiHooks) int {
 	flags := flag.NewFlagSet("matrica-agent gui", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	var settings guiSettings
@@ -179,8 +194,8 @@ func runBrowserGUIWithActivate(ctx context.Context, args []string, stdout, stder
 	var activeURL atomic.Value
 	releaseInstance, activated, err := acquireGUIInstance(catalog.Dir, func() {
 		u, _ := activeURL.Load().(string)
-		if onActivate != nil {
-			onActivate(u)
+		if hooks.onActivate != nil {
+			hooks.onActivate(u)
 			return
 		}
 		if u != "" && !*noBrowser {
@@ -232,6 +247,9 @@ func runBrowserGUIWithActivate(ctx context.Context, args []string, stdout, stder
 	finished := make(chan error, 1)
 	go func() { finished <- server.Serve(listener) }()
 	fmt.Fprintln(stdout, url)
+	if hooks.onReady != nil {
+		hooks.onReady(gui, url, cancel)
+	}
 	if !*noBrowser {
 		openGUI(url)
 	}
@@ -342,7 +360,7 @@ func (g *agentGUI) statusFor(profileID string) agent.TunnelStatus {
 
 func (g *agentGUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; font-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 	// Preserve Origin on same-origin form posts without sending the GUI URL to other origins.
 	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -358,6 +376,20 @@ func (g *agentGUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && r.URL.Path == g.path+"font-license.txt" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = io.WriteString(w, guiFontLicense)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == g.path+"gui.js" {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		_, _ = w.Write(guiJS)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == g.path+"state" {
+		view := g.view()
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(struct {
+			V    string `json:"v"`
+			Auto bool   `json:"auto"`
+		}{V: view.StateHash, Auto: view.AutoRefresh})
 		return
 	}
 	if r.URL.Path != g.path {
@@ -525,7 +557,41 @@ func (g *agentGUI) view() guiView {
 			view.ActiveCount = summaryActive
 		}
 	}
+	view.StateHash = guiStateHash(view)
 	return view
+}
+
+func guiStateHash(v guiView) string {
+	h := sha256.New()
+	writeField := func(s string) {
+		_, _ = io.WriteString(h, s)
+		_, _ = h.Write([]byte{0})
+	}
+	writeField(v.ProfileID)
+	writeField(v.ProfileName)
+	writeField(v.Node)
+	writeField(v.Credential)
+	writeField(v.Operation)
+	writeField(v.Message)
+	writeField(v.PairingCode)
+	if v.PairingExpiresAt != nil && !v.PairingExpiresAt.IsZero() {
+		writeField(v.PairingExpiresAt.UTC().Format(time.RFC3339))
+	}
+	writeField(string(v.TunnelStatus.Phase))
+	writeField(v.TunnelStatus.TunnelID)
+	writeField(v.TunnelStatus.ErrorCode)
+	writeField(v.TunnelStatus.ErrorMessage)
+	writeField(fmt.Sprintf("%d:%d:%d", v.ActiveCount, len(v.Services), len(v.ActiveServices)))
+	for _, s := range v.TunnelStatus.Services {
+		writeField(s.ID + ":" + string(s.Status) + ":" + s.ErrorReason)
+	}
+	for _, req := range v.Services {
+		writeField(fmt.Sprintf("%s:%v:%v:%s", req.Key, req.Tested, req.Pending, req.Message))
+	}
+	for _, p := range v.ProfileSummaries {
+		writeField(fmt.Sprintf("%s:%s:%s:%s", p.ID, p.Node, p.Operation, p.TunnelStatus.Phase))
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8])
 }
 
 func resolveDisplayTunnelStatus(catalogDir, profileDir, nodeID, operation string, local agent.TunnelStatus) agent.TunnelStatus {

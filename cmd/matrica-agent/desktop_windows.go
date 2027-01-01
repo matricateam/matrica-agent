@@ -3,24 +3,255 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
+	"net/url"
 	"os"
+	"os/signal"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
-	"github.com/lxn/walk"
-	gui "github.com/lxn/walk/declarative"
-	"github.com/matricateam/matrica-agent/internal/agent"
-	"github.com/matricateam/matrica-agent/internal/profile"
+	"github.com/wailsapp/go-webview2/pkg/edge"
+	"github.com/wailsapp/go-webview2/webviewloader"
 	"golang.org/x/sys/windows"
 )
+
+const (
+	desktopTitle = "Matrica Agent"
+
+	// Win32 window messages.
+	wmNull            = 0x0000
+	wmDestroy         = 0x0002
+	wmMove            = 0x0003
+	wmSize            = 0x0005
+	wmClose           = 0x0010
+	wmQueryEndSession = 0x0011
+	wmEndSession      = 0x0016
+	wmGetMinMaxInfo   = 0x0024
+	wmLButtonUp       = 0x0202
+	wmRButtonUp       = 0x0205
+	wmMoving          = 0x0216
+	wmDPIChanged      = 0x02E0
+	wmContextMenu     = 0x007B
+	wmApp             = 0x8000
+
+	wmAppTray     = wmApp + 1
+	wmAppActivate = wmApp + 2
+	wmAppQuit     = wmApp + 3
+	wmAppRefresh  = wmApp + 4
+	wmAppReload   = wmApp + 5
+
+	// Win32 window styles and show commands.
+	wsOverlappedWindow = 0x00CF0000
+	wsClipChildren     = 0x02000000
+	swHide             = 0
+	swShow             = 5
+	swRestore          = 9
+	spiGetWorkArea     = 0x0030
+	idcArrow           = 32512
+	idiApplication     = 32512
+	mbOK               = 0x00000000
+	mbIconError        = 0x00000010
+	mbIconInformation  = 0x00000040
+
+	// Win32 tray constants.
+	nimAdd              = 0x00000000
+	nimModify           = 0x00000001
+	nimDelete           = 0x00000002
+	nifMessage          = 0x00000001
+	nifIcon             = 0x00000002
+	nifTip              = 0x00000004
+	nifInfo             = 0x00000010
+	niifInfo            = 0x00000001
+	ninBalloonUserClick = 0x0405
+
+	// Win32 popup menu constants.
+	mfString     = 0x00000000
+	mfGrayed     = 0x00000001
+	mfSeparator  = 0x00000800
+	tpmRightBtn  = 0x0002
+	tpmNonotify  = 0x0080
+	tpmReturnCmd = 0x0100
+
+	// Popup menu command IDs.
+	trayCmdShow  = 1001
+	trayCmdStart = 1002
+	trayCmdStop  = 1003
+	trayCmdExit  = 1004
+
+	// Logical default and minimum window dimensions (at 96 DPI).
+	defaultWinWidth  = 860
+	defaultWinHeight = 780
+	minWinWidth      = 540
+	minWinHeight     = 520
+
+	// Win32 COLORREF (0x00BBGGRR) matching gui.html background #eef4f1.
+	desktopBgColorRef = 0x00f1f4ee
+)
+
+var (
+	user32   = windows.NewLazySystemDLL("user32.dll")
+	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
+	gdi32    = windows.NewLazySystemDLL("gdi32.dll")
+	shell32  = windows.NewLazySystemDLL("shell32.dll")
+	ole32    = windows.NewLazySystemDLL("ole32.dll")
+
+	procRegisterClassExW       = user32.NewProc("RegisterClassExW")
+	procUnregisterClassW       = user32.NewProc("UnregisterClassW")
+	procCreateWindowExW        = user32.NewProc("CreateWindowExW")
+	procDestroyWindow          = user32.NewProc("DestroyWindow")
+	procDefWindowProcW         = user32.NewProc("DefWindowProcW")
+	procGetMessageW            = user32.NewProc("GetMessageW")
+	procTranslateMessage       = user32.NewProc("TranslateMessage")
+	procDispatchMessageW       = user32.NewProc("DispatchMessageW")
+	procPostMessageW           = user32.NewProc("PostMessageW")
+	procPostQuitMessage        = user32.NewProc("PostQuitMessage")
+	procShowWindow             = user32.NewProc("ShowWindow")
+	procUpdateWindow           = user32.NewProc("UpdateWindow")
+	procSetForegroundWindow    = user32.NewProc("SetForegroundWindow")
+	procIsWindowVisible        = user32.NewProc("IsWindowVisible")
+	procSystemParametersInfoW  = user32.NewProc("SystemParametersInfoW")
+	procGetDpiForWindow        = user32.NewProc("GetDpiForWindow")
+	procMessageBoxW            = user32.NewProc("MessageBoxW")
+	procLoadCursorW            = user32.NewProc("LoadCursorW")
+	procLoadIconW              = user32.NewProc("LoadIconW")
+	procCreateIconFromResEx    = user32.NewProc("CreateIconFromResourceEx")
+	procDestroyIcon            = user32.NewProc("DestroyIcon")
+	procCreatePopupMenu        = user32.NewProc("CreatePopupMenu")
+	procAppendMenuW            = user32.NewProc("AppendMenuW")
+	procTrackPopupMenu         = user32.NewProc("TrackPopupMenu")
+	procDestroyMenu            = user32.NewProc("DestroyMenu")
+	procGetCursorPos           = user32.NewProc("GetCursorPos")
+	procRegisterWindowMessageW = user32.NewProc("RegisterWindowMessageW")
+	procGetModuleHandleW       = kernel32.NewProc("GetModuleHandleW")
+	procCreateSolidBrush       = gdi32.NewProc("CreateSolidBrush")
+	procDeleteObject           = gdi32.NewProc("DeleteObject")
+	procShellNotifyIconW       = shell32.NewProc("Shell_NotifyIconW")
+	procCoInitializeEx         = ole32.NewProc("CoInitializeEx")
+	procCoUninitialize         = ole32.NewProc("CoUninitialize")
+)
+
+// Test seams for headless CI and fallback verification.
+var (
+	detectWebView2     = defaultDetectWebView2
+	openDesktopBrowser = openGUI
+)
+
+func defaultDetectWebView2() (string, error) {
+	return webviewloader.GetAvailableCoreWebView2BrowserVersionString("")
+}
+
+type desktopTestHandle struct {
+	URL     string
+	WebView bool
+	Start   func()
+	Stop    func()
+	Exit    func()
+}
+
+type winPoint struct {
+	x, y int32
+}
+
+type winRect struct {
+	left, top, right, bottom int32
+}
+
+type winMsg struct {
+	hwnd     uintptr
+	message  uint32
+	wParam   uintptr
+	lParam   uintptr
+	time     uint32
+	pt       winPoint
+	lPrivate uint32
+}
+
+type minMaxInfo struct {
+	ptReserved     winPoint
+	ptMaxSize      winPoint
+	ptMaxPosition  winPoint
+	ptMinTrackSize winPoint
+	ptMaxTrackSize winPoint
+}
+
+type wndClassExW struct {
+	cbSize        uint32
+	style         uint32
+	lpfnWndProc   uintptr
+	cbClsExtra    int32
+	cbWndExtra    int32
+	hInstance     uintptr
+	hIcon         uintptr
+	hCursor       uintptr
+	hbrBackground uintptr
+	lpszMenuName  *uint16
+	lpszClassName *uint16
+	hIconSm       uintptr
+}
+
+type notifyIconDataW struct {
+	cbSize           uint32
+	hWnd             uintptr
+	uID              uint32
+	uFlags           uint32
+	uCallbackMessage uint32
+	hIcon            uintptr
+	szTip            [128]uint16
+	dwState          uint32
+	dwStateMask      uint32
+	szInfo           [256]uint16
+	uTimeoutOrVer    uint32
+	szInfoTitle      [64]uint16
+	dwInfoFlags      uint32
+	guidItem         windows.GUID
+	hBalloonIcon     uintptr
+}
+
+var (
+	desktopAppsMu     sync.RWMutex
+	desktopApps       = make(map[uintptr]*winDesktopApp)
+	desktopWndProcPtr = windows.NewCallback(desktopWndProc)
+	desktopClassSeq   atomic.Uint64
+)
+
+type winDesktopApp struct {
+	hwnd          uintptr
+	hwndAtomic    atomic.Uintptr
+	icon          uintptr
+	ownIcon       bool
+	bgBrush       uintptr
+	className     *uint16
+	hInstance     uintptr
+	taskbarMsg    uint32
+	trayInstalled bool
+	trayNotified  bool
+
+	chromium    *edge.Chromium
+	hasWebView  bool
+	tempDataDir string
+
+	controller *agentGUI
+	localURL   string
+	cancel     context.CancelFunc
+
+	quitting atomic.Bool
+	exitOnce sync.Once
+	exitCode atomic.Int32
+}
 
 func init() {
 	desktopMain = runDesktop
@@ -30,603 +261,792 @@ func runDesktop(args []string) int {
 	return runDesktopWindow(args, nil)
 }
 
-func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func(), func())) int {
+func runDesktopWindow(args []string, ready func(desktopTestHandle)) int {
 	runtime.LockOSThread()
-	defer runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 
-	const title = "Matrica Agent"
-	flags := flag.NewFlagSet(title, flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	configDir := flags.String("config-dir", "", "پوشهٔ داده")
-	profileID := flags.String("profile", "", "شناسهٔ محلی پروفایل")
-	controlURL := flags.String("control", os.Getenv("MATRICA_CONTROL_URL"), "نشانی Control Plane")
-	gatewayURL := flags.String("gateway", os.Getenv("MATRICA_GATEWAY_URL"), "نشانی Gateway")
-	resourceFile := flags.String("resources", "", "مسیر فایل Resource")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
-		if !errors.Is(err, flag.ErrHelp) {
-			walk.MsgBox(nil, title, "پارامترهای پذیرفته‌شده: --config-dir DIR، --profile ID، --control URL، --gateway URL، --resources FILE", walk.MsgBoxIconError)
-			return 2
-		}
-		walk.MsgBox(nil, title, "برای انتخاب پروفایل و مسیر داده از --profile ID و --config-dir DIR استفاده کنید. --resources FILE مسیر فایل Resource را تعیین می‌کند.", walk.MsgBoxIconInformation)
-		return 0
-	}
-	catalog, err := profile.Open(*configDir)
-	if err != nil {
-		walk.MsgBox(nil, title, explain(err), walk.MsgBoxIconError)
-		return 1
-	}
-
-	var activateWindow atomic.Pointer[func()]
-	releaseInstance, activated, err := acquireGUIInstance(catalog.Dir, func() {
-		if fn := activateWindow.Load(); fn != nil {
-			(*fn)()
-		}
-	})
-	if err != nil {
-		walk.MsgBox(nil, title, explain(err), walk.MsgBoxIconError)
-		return 1
-	}
-	if activated {
-		return 0
-	}
-	defer releaseInstance()
-
-	p, err := chooseGUIProfile(catalog, *profileID)
-	if err != nil {
-		walk.MsgBox(nil, title, explain(err), walk.MsgBoxIconError)
-		return 1
-	}
-	settings := p.Settings
-	settings.Control = cliSetting(flags, "control", *controlURL, settings.Control)
-	settings.Gateway = cliSetting(flags, "gateway", *gatewayURL, settings.Gateway)
-	settings.Resources = cliSetting(flags, "resources", *resourceFile, settings.Resources)
-
-	font, removeFont := desktopFont()
-	defer removeFont()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	controller := &agentGUI{ctx: ctx, runner: run, now: time.Now, store: p.Store, catalog: &catalog, profileID: p.ID, profileName: p.Name, settings: settings}
-	var (
-		window                                                   *walk.MainWindow
-		notify                                                   *walk.NotifyIcon
-		trayStart, trayStop                                      *walk.Action
-		control, gateway, resource                               *walk.LineEdit
-		openProfile, activeConnections                           *walk.Label
-		profileList                                              *walk.ComboBox
-		profileIDs                                               []string
-		profileName, dataDir                                     *walk.LineEdit
-		autoConnect                                              *walk.CheckBox
-		selectProfile, createProfile, saveProfile, deleteProfile *walk.PushButton
-		node, token, pairingCodeEdit                                           *walk.LineEdit
-		pairingBox                                                             *walk.Composite
-		credential, state, serviceHealth, message                              *walk.Label
-		enrollmentHint, pairingMeta                                            *walk.Label
-		enroll, enrollHeadless, copyPairing, cancelEnroll, recoverNode, resetCred *walk.PushButton
-		start, stop, exit                                                      *walk.PushButton
-	)
-	exiting := false
-	quitting := false
-	trayNotified := false
-	refresh := func() {
-		view := controller.view()
-		statusText := view.TunnelLabel
-		switch view.Operation {
-		case "stopping":
-			statusText = "در حال توقف"
-		case "enrolling":
-			if view.PairingCode != "" {
-				statusText = "منتظر تأیید کد تطبیق در داشبورد"
-			} else {
-				statusText = "در حال ثبت یا بازیابی"
-			}
-		}
-		if view.TunnelStatus.TunnelID != "" && view.TunnelStatus.Phase == agent.PhaseConnected {
-			statusText += "  ·  " + view.TunnelStatus.TunnelID
-		}
-		_ = state.SetText(statusText)
-		if notify != nil {
-			tip := fmt.Sprintf("%s — %s (فعال: %d)", title, statusText, view.ActiveCount)
-			_ = notify.SetToolTip(tip)
-		}
-		_ = activeConnections.SetText(formatActiveConnections(view))
-		_ = serviceHealth.SetText(formatServiceHealthSummary(view.TunnelStatus.Services))
-		text := view.Credential
-		if view.Node != "" {
-			text += "  ·  " + view.Node
-		}
-		_ = credential.SetText(text)
-		msgText := view.Message
-		if msgText == "" && view.TunnelStatus.ErrorMessage != "" {
-			msgText = view.TunnelStatus.ErrorMessage
-		}
-		_ = message.SetText(msgText)
-		_ = dataDir.SetText(view.Dir)
-		_ = openProfile.SetText(view.ProfileName)
-		idle := view.Operation == "" && !exiting
-		running := view.Operation == "running" && !exiting
-		enrolling := view.Operation == "enrolling" && !exiting
-		hasPairing := view.PairingCode != ""
-		start.SetEnabled(idle)
-		if trayStart != nil {
-			_ = trayStart.SetEnabled(idle)
-		}
-		enroll.SetEnabled(idle && view.Node == "")
-		enrollHeadless.SetEnabled(idle && view.Node == "")
-		pairingBox.SetVisible(enrolling || hasPairing)
-		wantCode := view.PairingCode
-		if wantCode == "" && enrolling {
-			wantCode = "در حال دریافت کد…"
-		}
-		if pairingCodeEdit.Text() != wantCode {
-			_ = pairingCodeEdit.SetText(wantCode)
-		}
-		copyPairing.SetEnabled(hasPairing && !exiting)
-		cancelEnroll.SetEnabled(enrolling)
-		pairingMeta.SetVisible(hasPairing)
-		if hasPairing {
-			meta := "کد را در داشبورد تأیید کنید تا دستگاه خودکار ثبت شود."
-			if view.PairingExpiresAt != nil && !view.PairingExpiresAt.IsZero() {
-				meta += " مهلت تا " + view.PairingExpiresAt.UTC().Format(time.RFC3339)
-			}
-			if pairingMeta.Text() != meta {
-				_ = pairingMeta.SetText(meta)
-			}
-		}
-		enrollmentHint.SetVisible(view.Node != "")
-		recoverNode.SetEnabled(idle)
-		resetCred.SetEnabled(idle && view.Node != "")
-		resetCred.SetVisible(view.Node != "")
-		node.SetEnabled(idle && view.Node == "")
-		// Switching or creating profiles stays enabled while other profiles run.
-		profileList.SetEnabled(!exiting && len(profileIDs) != 0)
-		selectProfile.SetEnabled(!exiting && len(profileIDs) != 0)
-		createProfile.SetEnabled(!exiting)
-		saveProfile.SetEnabled(idle && view.ProfileID != "")
-		deleteProfile.SetEnabled(idle && view.ProfileID != "")
-		autoConnect.SetEnabled(idle && view.ProfileID != "")
-		stop.SetEnabled(running)
-		if trayStop != nil {
-			_ = trayStop.SetEnabled(running)
-		}
+
+	if len(args) == 1 && args[0] == "version" {
+		return run(ctx, args, os.Stdin, os.Stdout, os.Stderr, time.Now)
 	}
-	readSettings := func() guiSettings {
-		return guiSettings{
-			Control: control.Text(), Gateway: gateway.Text(), Resources: resource.Text(),
-			AutoConnect: autoConnect.Checked(),
-		}
+	if code, handled := checkDesktopHelpOrFlags(args, ready == nil); handled {
+		return code
 	}
-	syncProfiles := func() {
-		profiles, err := controller.profiles()
-		if err != nil {
-			walk.MsgBox(window, title, explain(err), walk.MsgBoxIconError)
-			return
-		}
-		view := controller.view()
-		profileIDs = make([]string, len(profiles))
-		names := make([]string, len(profiles))
-		selected := -1
-		for i, p := range profiles {
-			profileIDs[i], names[i] = p.ID, p.Name
-			if view.ProfileID == p.ID {
-				selected = i
-			}
-		}
-		_ = profileList.SetModel(names)
-		_ = profileList.SetCurrentIndex(selected)
+
+	// Ensure STA COM is initialized on this OS thread (needed when invoked from tests).
+	const coinitApartmentThreaded = 0x2
+	hr, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded)
+	if hr == 0 || hr == 1 { // S_OK or S_FALSE
+		defer procCoUninitialize.Call()
 	}
-	syncSettings := func(view guiView) {
-		_ = control.SetText(view.Control)
-		_ = gateway.SetText(view.Gateway)
-		_ = resource.SetText(view.Resources)
-		autoConnect.SetChecked(view.AutoConnect)
-		_ = token.SetText("")
-		_ = node.SetText("")
+
+	type readyPayload struct {
+		gui    *agentGUI
+		url    string
+		cancel context.CancelFunc
 	}
-	act := func(action string) {
-		selected := controller.view().ProfileID
-		controller.apply(action, readSettings(), token.Text(), node.Text(), nil)
-		if action == "enroll" || action == "recover" {
-			_ = token.SetText("")
-		}
-		if controller.view().ProfileID != selected {
-			syncProfiles()
-		}
-		refresh()
-	}
-	manage := func(action string) {
-		view := controller.view()
-		target := ""
-		index := profileList.CurrentIndex()
-		if index >= 0 && index < len(profileIDs) {
-			target = profileIDs[index]
-		}
-		localOnly := false
-		if action == "delete-profile" {
-			confirmed := walk.MsgBox(window, "حذف محلی پروفایل",
-				"اعتبار و تنظیمات محلی «"+view.ProfileName+"» حذف می‌شوند. لغو دسترسی سرور از داشبورد انجام می‌شود. پروفایل محلی حذف شود؟",
-				walk.MsgBoxYesNo|walk.MsgBoxIconWarning|walk.MsgBoxDefButton2)
-			if confirmed != walk.DlgCmdYes {
-				return
-			}
-			localOnly = true
-		}
-		controller.manageProfile(action, view.ProfileID, target, profileName.Text(), localOnly, readSettings())
-		updated := controller.view()
-		if view.ProfileID != updated.ProfileID {
-			_ = profileName.SetText("")
-			syncSettings(updated)
-		}
-		syncProfiles()
-		refresh()
-	}
-	showWindow := func() {
-		restoreForeground(uintptr(window.Handle()))
-		window.Show()
-		_ = window.Activate()
-	}
-	startTunnel := func() { act("start") }
-	stopTunnel := func() { act("stop") }
-	exitWindow := func() {
-		quitting = true
-		_ = window.Close()
-	}
-	browseResources := func() {
-		dialog := walk.FileDialog{Title: "انتخاب فایل Resource", Filter: "JSON (*.json)|*.json|All files (*.*)|*.*", FilePath: resource.Text()}
-		if selected, err := dialog.ShowOpen(window); err == nil && selected {
-			_ = resource.SetText(dialog.FilePath)
-		}
-	}
-	copyPairingCode := func() {
-		code := controller.view().PairingCode
-		if code == "" {
-			return
-		}
-		if err := walk.Clipboard().SetText(code); err != nil {
-			controller.setMessage("کپی کد تطبیق ممکن نشد.")
-			refresh()
-			return
-		}
-		controller.setMessage("کد تطبیق کپی شد. آن را در داشبورد تأیید کنید.")
-		refresh()
-	}
-	layout := gui.MainWindow{
-		AssignTo: &window, Title: title, Size: gui.Size{Width: 740, Height: 820},
-		MinSize: gui.Size{Width: 620, Height: 720}, RightToLeftLayout: true,
-		Font: gui.Font{Family: font, PointSize: 10}, Layout: gui.VBox{},
-		Children: []gui.Widget{
-			gui.GroupBox{Title: "پروفایل‌های محلی", Layout: gui.Grid{Columns: 2}, Children: []gui.Widget{
-				gui.ComboBox{AssignTo: &profileList, Model: []string{}},
-				gui.PushButton{AssignTo: &selectProfile, Text: "بازکردن پروفایل", OnClicked: func() { manage("select-profile") }},
-				gui.LineEdit{AssignTo: &profileName, CueBanner: "نام پروفایل تازه", MaxLength: 100},
-				gui.PushButton{AssignTo: &createProfile, Text: "ساخت پروفایل", OnClicked: func() { manage("create-profile") }},
-				gui.PushButton{AssignTo: &saveProfile, Text: "ذخیرهٔ تنظیمات", OnClicked: func() { manage("save-profile") }},
-				gui.PushButton{AssignTo: &deleteProfile, Text: "حذف محلی", OnClicked: func() { manage("delete-profile") }},
-			}},
-			gui.GroupBox{Title: "وضعیت دستگاه و تونل", Layout: gui.Grid{Columns: 2}, Children: []gui.Widget{
-				gui.Label{Text: "پروفایل باز"}, gui.Label{AssignTo: &openProfile},
-				gui.Label{Text: "اتصال‌های فعال"}, gui.Label{AssignTo: &activeConnections},
-				gui.Label{Text: "اعتبار محلی"}, gui.Label{AssignTo: &credential},
-				gui.Label{Text: "وضعیت تونل"}, gui.Label{AssignTo: &state},
-				gui.Label{Text: "سلامت سرویس‌ها"}, gui.Label{AssignTo: &serviceHealth},
-				gui.Label{Text: "مسیر داده"}, gui.LineEdit{AssignTo: &dataDir, ReadOnly: true},
-			}},
-			gui.GroupBox{Title: "اجرای Agent", Layout: gui.Grid{Columns: 2}, Children: []gui.Widget{
-				gui.Label{Text: "نشانی Gateway"}, gui.LineEdit{AssignTo: &gateway, Text: settings.Gateway, CueBanner: "https://agent.example.test"},
-				gui.Label{Text: "فایل Resource (اختیاری)"},
-				gui.Composite{Layout: gui.HBox{MarginsZero: true}, Children: []gui.Widget{
-					gui.LineEdit{AssignTo: &resource, Text: settings.Resources}, gui.PushButton{Text: "انتخاب فایل…", OnClicked: browseResources},
-				}},
-				gui.CheckBox{AssignTo: &autoConnect, ColumnSpan: 2, Text: "ترجیح اتصال خودکار", Checked: settings.AutoConnect},
-				gui.PushButton{AssignTo: &start, Text: "شروع", OnClicked: startTunnel},
-				gui.PushButton{AssignTo: &stop, Text: "توقف", OnClicked: stopTunnel},
-			}},
-			gui.GroupBox{Title: "ثبت یا بازیابی دستگاه", Layout: gui.Grid{Columns: 2}, Children: []gui.Widget{
-				gui.Label{Text: "نشانی Control Plane"}, gui.LineEdit{AssignTo: &control, Text: settings.Control, CueBanner: "https://control.example.test"},
-				gui.Label{Text: "توکن ثبت یا بازیابی"}, gui.LineEdit{AssignTo: &token, PasswordMode: true, CueBanner: "برای ثبت با کد تطبیق لازم نیست"},
-				gui.Label{Text: "شناسهٔ دستگاه برای بازیابی"}, gui.LineEdit{AssignTo: &node, CueBanner: "در صورت نبود اعتبار قبلی"},
-				gui.PushButton{AssignTo: &enroll, Text: "ثبت با توکن", OnClicked: func() { act("enroll") }},
-				gui.PushButton{AssignTo: &enrollHeadless, Text: "ثبت با کد تطبیق", OnClicked: func() { act("enroll-headless") }},
-				gui.Composite{AssignTo: &pairingBox, ColumnSpan: 2, Visible: false, Layout: gui.HBox{MarginsZero: true}, Children: []gui.Widget{
-					gui.Label{Text: "کد تطبیق"},
-					gui.LineEdit{AssignTo: &pairingCodeEdit, ReadOnly: true},
-					gui.PushButton{AssignTo: &copyPairing, Text: "کپی کد", OnClicked: copyPairingCode},
-					gui.PushButton{AssignTo: &cancelEnroll, Text: "لغو ثبت", OnClicked: func() { act("cancel-enroll") }},
-				}},
-				gui.Label{AssignTo: &pairingMeta, ColumnSpan: 2, Visible: false},
-				gui.PushButton{AssignTo: &recoverNode, Text: "بازیابی", OnClicked: func() { act("recover") }},
-				gui.PushButton{AssignTo: &resetCred, Text: "پاک کردن اعتبار محلی (ثبت جدید)", OnClicked: func() {
-					if walk.MsgBox(window, title, "اعتبار محلی این دستگاه پاک شود تا بتوانید دوباره ثبت کنید؟", walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) == walk.DlgCmdYes {
-						act("reset")
+	readyCh := make(chan readyPayload, 1)
+	finished := make(chan int, 1)
+	var errBuf bytes.Buffer
+	var appPtr atomic.Pointer[winDesktopApp]
+
+	go func() {
+		flags := append(append([]string{}, args...), "--no-browser", "--no-tray")
+		code := runBrowserGUIWithHooks(ctx, flags, io.Discard, &errBuf, time.Now, run, guiHooks{
+			onActivate: func(string) {
+				if app := appPtr.Load(); app != nil {
+					if h := app.hwndAtomic.Load(); h != 0 {
+						_, _, _ = procPostMessageW.Call(h, wmAppActivate, 0, 0)
 					}
-				}},
-				gui.Label{AssignTo: &enrollmentHint, ColumnSpan: 2, Text: "این دستگاه ثبت شده است. برای اعتبار تازه از «بازیابی»، یا پس از حذف در پنل از «پاک کردن اعتبار محلی» استفاده کنید."},
-			}},
-			gui.Label{AssignTo: &message, Text: " ", MinSize: gui.Size{Height: 25}},
-			gui.VSpacer{},
-			gui.Composite{Layout: gui.HBox{MarginsZero: true}, Children: []gui.Widget{
-				gui.PushButton{Text: "درخواست‌های سرویس", OnClicked: func() { showServices(window, controller) }},
-				gui.PushButton{Text: "گزارش تشخیصی", OnClicked: func() { showDiagnostics(window, controller) }},
-				gui.HSpacer{},
-				gui.PushButton{AssignTo: &exit, Text: "خروج (Exit)", OnClicked: exitWindow},
-			}},
-		},
+				}
+			},
+			onReady: func(g *agentGUI, u string, stopServer context.CancelFunc) {
+				select {
+				case readyCh <- readyPayload{gui: g, url: u, cancel: stopServer}:
+				default:
+				}
+			},
+		})
+		finished <- code
+	}()
+
+	var payload readyPayload
+	select {
+	case payload = <-readyCh:
+	case code := <-finished:
+		if code != 0 && ready == nil {
+			msg := strings.TrimSpace(errBuf.String())
+			if msg == "" {
+				msg = "رابط Matrica Agent باز نشد. پارامترهای اجرا را بررسی کنید."
+			}
+			showMessageBox(desktopTitle, msg, mbIconError)
+		}
+		return code
 	}
-	if err := layout.Create(); err != nil {
-		walk.MsgBox(nil, title, err.Error(), walk.MsgBoxIconError)
+
+	app, err := createDesktopApp(payload.gui, payload.url, func() {
+		payload.cancel()
+		cancel()
+	})
+	if err != nil {
+		payload.cancel()
+		cancel()
+		code := <-finished
+		if ready == nil {
+			showMessageBox(desktopTitle, err.Error(), mbIconError)
+		}
+		if code != 0 {
+			return code
+		}
 		return 1
 	}
-	bringToFront := func() {
-		window.Synchronize(showWindow)
+	appPtr.Store(app)
+	defer func() {
+		appPtr.Store(nil)
+		app.cleanup()
+	}()
+
+	// Try to embed Edge WebView2; if runtime is absent, fall back cleanly to default browser + tray.
+	if app.tryInitWebView() {
+		app.showWindow()
+	} else {
+		openDesktopBrowser(app.localURL)
+		if app.trayInstalled && ready == nil {
+			app.showBalloon(desktopTitle, "WebView2 روی این سیستم یافت نشد؛ رابط در مرورگر باز شد و Matrica Agent در نوار وظیفه (System Tray) فعال است.")
+		}
 	}
-	activateWindow.Store(&bringToFront)
 
-	if icon := walk.IconApplication(); icon != nil {
-		_ = window.SetIcon(icon)
-	}
-	if ni, err := walk.NewNotifyIcon(window); err == nil {
-		notify = ni
-		defer func() { _ = notify.Dispose() }()
-		if icon := walk.IconApplication(); icon != nil {
-			_ = notify.SetIcon(icon)
+	hwnd := app.hwnd
+
+	// Watcher: when the HTTP GUI server stops (e.g. Exit button in gui.html or SIGINT), exit the Win32 loop.
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		code := <-finished
+		app.exitCode.Store(int32(code))
+		if hwnd != 0 {
+			_, _, _ = procPostMessageW.Call(hwnd, wmAppQuit, 0, 0)
 		}
-		_ = notify.SetToolTip(title)
-		notify.MouseDown().Attach(func(_, _ int, button walk.MouseButton) {
-			if button == walk.LeftButton {
-				showWindow()
-			}
-		})
-		notify.MessageClicked().Attach(showWindow)
+	}()
 
-		showAction := walk.NewAction()
-		_ = showAction.SetText("نمایش پنجره")
-		showAction.Triggered().Attach(showWindow)
-
-		trayStart = walk.NewAction()
-		_ = trayStart.SetText("شروع")
-		trayStart.Triggered().Attach(startTunnel)
-
-		trayStop = walk.NewAction()
-		_ = trayStop.SetText("توقف")
-		trayStop.Triggered().Attach(stopTunnel)
-
-		exitAction := walk.NewAction()
-		_ = exitAction.SetText("خروج (Exit)")
-		exitAction.Triggered().Attach(exitWindow)
-
-		actions := notify.ContextMenu().Actions()
-		_ = actions.Add(showAction)
-		_ = actions.Add(walk.NewSeparatorAction())
-		_ = actions.Add(trayStart)
-		_ = actions.Add(trayStop)
-		_ = actions.Add(walk.NewSeparatorAction())
-		_ = actions.Add(exitAction)
-		_ = notify.SetVisible(true)
-	}
-	window.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
-		if !quitting && notify != nil && reason == walk.CloseReasonUser {
-			*canceled = true
-			window.Hide()
-			if !trayNotified {
-				trayNotified = true
-				_ = notify.ShowInfo(title, "برنامه در نوار وظیفه (System Tray) فعال است. برای خروج کامل، روی آیکون کلیک راست کنید و «خروج (Exit)» را بزنید.")
-			}
-			return
-		}
-		controller.stopAll()
-		done := controller.pending()
-		if done == nil {
-			cancel()
-			return
-		}
-		*canceled = true
-		if exiting {
-			return
-		}
-		exiting = true
-		exit.SetEnabled(false)
-		refresh()
-		_ = state.SetText("در حال توقف و خروج")
-		cancel()
-		go func() {
-			<-done
-			window.Synchronize(func() {
-				quitting = true
-				_ = window.Close()
-			})
-		}()
-	})
-	syncProfiles()
-	refresh()
+	// Periodic tray tooltip refresh.
+	tickerStop := make(chan struct{})
+	defer close(tickerStop)
 	go func() {
 		ticker := time.NewTicker(400 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
+			case <-tickerStop:
+				return
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				window.Synchronize(func() {
-					if ctx.Err() == nil {
-						refresh()
-					}
-				})
+				if hwnd != 0 && !app.quitting.Load() {
+					_, _, _ = procPostMessageW.Call(hwnd, wmAppRefresh, 0, 0)
+				}
 			}
 		}
 	}()
+
 	if ready != nil {
-		ready(window, startTunnel, stopTunnel, exitWindow)
+		handle := desktopTestHandle{
+			URL:     app.localURL,
+			WebView: app.hasWebView,
+			Start:   func() { app.startSelected() },
+			Stop:    func() { app.stopSelected() },
+			Exit:    func() { app.requestQuit() },
+		}
+		go ready(handle)
 	}
-	return window.Run()
+
+	// Win32 message loop on the main OS thread.
+	var msg winMsg
+	for {
+		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
+		if int32(ret) <= 0 {
+			break
+		}
+		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
+	}
+
+	// Guarantee backend server & tunnels have fully shut down before returning.
+	app.requestQuit()
+	<-watcherDone
+	return int(app.exitCode.Load())
 }
 
-func restoreForeground(hwnd uintptr) {
-	if hwnd == 0 {
-		return
+func checkDesktopHelpOrFlags(args []string, showDialogs bool) (int, bool) {
+	flags := flag.NewFlagSet(desktopTitle, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.String("config-dir", "", "")
+	flags.String("profile", "", "")
+	flags.String("control", "", "")
+	flags.String("gateway", "", "")
+	flags.String("resources", "", "")
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+		if errors.Is(err, flag.ErrHelp) {
+			if showDialogs {
+				showMessageBox(desktopTitle, "برای انتخاب پروفایل و مسیر داده از --profile ID و --config-dir DIR استفاده کنید. --resources FILE مسیر فایل Resource را تعیین می‌کند.", mbIconInformation)
+			}
+			return 0, true
+		}
+		if showDialogs {
+			showMessageBox(desktopTitle, "پارامترهای پذیرفته‌شده: --config-dir DIR، --profile ID، --control URL، --gateway URL، --resources FILE", mbIconError)
+		}
+		return 2, true
 	}
-	user32 := windows.NewLazySystemDLL("user32.dll")
-	const swRestore = 9
-	_, _, _ = user32.NewProc("ShowWindow").Call(hwnd, swRestore)
-	_, _, _ = user32.NewProc("SetForegroundWindow").Call(hwnd)
+	return 0, false
 }
 
-func formatActiveConnections(view guiView) string {
-	var parts []string
-	for _, s := range view.ProfileSummaries {
-		if s.Operation == "running" || s.TunnelStatus.Phase == agent.PhaseConnected || s.TunnelStatus.Phase == agent.PhaseConnecting || s.TunnelStatus.Phase == agent.PhaseRetrying {
-			parts = append(parts, s.Name+": "+s.TunnelLabel)
-		}
-	}
-	if len(parts) == 0 {
-		return "۰ پروفایل فعال"
-	}
-	return fmt.Sprintf("%d پروفایل فعال (%s)", len(parts), strings.Join(parts, " · "))
-}
-
-func formatServiceHealthSummary(services []agent.ServiceHealth) string {
-	if len(services) == 0 {
-		return "سرویسی گزارش نشده است"
-	}
-	parts := make([]string, 0, len(services))
-	for _, s := range services {
-		label := s.Name
-		if label == "" {
-			label = s.ID
-		}
-		entry := label + ": " + agent.ServiceStatusLabel(s.Status)
-		if s.ErrorReason != "" {
-			entry += " (" + agent.ServiceReasonLabel(s.ErrorReason) + ")"
-		}
-		parts = append(parts, entry)
-	}
-	return strings.Join(parts, "  ·  ")
-}
-
-func showDiagnostics(owner *walk.MainWindow, g *agentGUI) {
-	view := g.view()
-	var lines []string
-	lines = append(lines, view.DiagnosticReport)
-	if len(view.ProfileSummaries) > 1 {
-		lines = append(lines, "", "--- خلاصهٔ همهٔ پروفایل‌ها ---")
-		for _, s := range view.ProfileSummaries {
-			lines = append(lines, s.TunnelStatus.DiagnosticReport(s.Name, s.Node), "")
-		}
-	}
-	report := strings.TrimSpace(strings.Join(lines, "\n"))
-	var dlg *walk.Dialog
-	_, err := (gui.Dialog{
-		AssignTo:          &dlg,
-		Title:             "گزارش تشخیصی (بدون اطلاعات حساس)",
-		RightToLeftLayout: true,
-		MinSize:           gui.Size{Width: 540, Height: 380},
-		Layout:            gui.VBox{},
-		Children: []gui.Widget{
-			gui.TextEdit{Text: report, ReadOnly: true, VScroll: true},
-			gui.Composite{Layout: gui.HBox{MarginsZero: true}, Children: []gui.Widget{
-				gui.HSpacer{},
-				gui.PushButton{Text: "بستن", OnClicked: func() { dlg.Accept() }},
-			}},
-		},
-	}).Run(owner)
+func createDesktopApp(controller *agentGUI, localURL string, cancel context.CancelFunc) (*winDesktopApp, error) {
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	classNameStr := fmt.Sprintf("MatricaAgentDesktopWnd_%d_%d", os.Getpid(), desktopClassSeq.Add(1))
+	className, err := windows.UTF16PtrFromString(classNameStr)
 	if err != nil {
-		walk.MsgBox(owner, "گزارش تشخیصی", report, walk.MsgBoxIconInformation)
+		return nil, err
 	}
+	titlePtr, err := windows.UTF16PtrFromString(desktopTitle)
+	if err != nil {
+		return nil, err
+	}
+
+	icon, ownIcon := createMatricaHICON()
+	cursor, _, _ := procLoadCursorW.Call(0, idcArrow)
+	bgBrush, _, _ := procCreateSolidBrush.Call(desktopBgColorRef)
+
+	wc := wndClassExW{
+		cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+		lpfnWndProc:   desktopWndProcPtr,
+		hInstance:     hInst,
+		hIcon:         icon,
+		hCursor:       cursor,
+		hbrBackground: bgBrush,
+		lpszClassName: className,
+		hIconSm:       icon,
+	}
+	if r, _, regErr := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); r == 0 {
+		if ownIcon && icon != 0 {
+			_, _, _ = procDestroyIcon.Call(icon)
+		}
+		if bgBrush != 0 {
+			_, _, _ = procDeleteObject.Call(bgBrush)
+		}
+		return nil, fmt.Errorf("ثبت پنجرهٔ برنامه ممکن نشد: %w", regErr)
+	}
+
+	x, y, w, h := centeredWindowRect(defaultWinWidth, defaultWinHeight)
+	hwnd, _, createErr := procCreateWindowExW.Call(
+		0,
+		uintptr(unsafe.Pointer(className)),
+		uintptr(unsafe.Pointer(titlePtr)),
+		wsOverlappedWindow|wsClipChildren,
+		uintptr(x), uintptr(y), uintptr(w), uintptr(h),
+		0, 0, hInst, 0,
+	)
+	if hwnd == 0 {
+		_, _, _ = procUnregisterClassW.Call(uintptr(unsafe.Pointer(className)), hInst)
+		if ownIcon && icon != 0 {
+			_, _, _ = procDestroyIcon.Call(icon)
+		}
+		if bgBrush != 0 {
+			_, _, _ = procDeleteObject.Call(bgBrush)
+		}
+		return nil, fmt.Errorf("ساخت پنجرهٔ برنامه ممکن نشد: %w", createErr)
+	}
+
+	taskbarName, _ := windows.UTF16PtrFromString("TaskbarCreated")
+	taskbarMsg, _, _ := procRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(taskbarName)))
+
+	app := &winDesktopApp{
+		hwnd:       hwnd,
+		icon:       icon,
+		ownIcon:    ownIcon,
+		bgBrush:    bgBrush,
+		className:  className,
+		hInstance:  hInst,
+		taskbarMsg: uint32(taskbarMsg),
+		controller: controller,
+		localURL:   localURL,
+		cancel:     cancel,
+	}
+	app.hwndAtomic.Store(hwnd)
+
+	desktopAppsMu.Lock()
+	desktopApps[hwnd] = app
+	desktopAppsMu.Unlock()
+
+	app.installTray()
+	return app, nil
 }
 
-func desktopFont() (string, func()) {
-	gdi := windows.NewLazySystemDLL("gdi32.dll")
-	add := gdi.NewProc("AddFontMemResourceEx")
-	remove := gdi.NewProc("RemoveFontMemResourceEx")
-	var count uint32
-	handle, _, _ := add.Call(uintptr(unsafe.Pointer(&guiFont[0])), uintptr(len(guiFont)), 0, uintptr(unsafe.Pointer(&count)))
-	if handle == 0 {
-		return "Segoe UI", func() {}
+func (a *winDesktopApp) tryInitWebView() bool {
+	ver, err := detectWebView2()
+	if err != nil || strings.TrimSpace(ver) == "" {
+		return false
 	}
-	return "Estedad", func() { _, _, _ = remove.Call(handle) }
-}
+	tempDir, err := os.MkdirTemp("", "matrica-agent-wv2-*")
+	if err != nil {
+		return false
+	}
+	a.tempDataDir = tempDir
 
-func showServices(owner *walk.MainWindow, g *agentGUI) {
-	view := g.view()
-	svcs := g.servicesFor(view.ProfileID)
-	requests := svcs.Requests()
-	if len(requests) == 0 {
-		active := svcs.Active()
-		if len(active) == 0 {
-			walk.MsgBox(owner, "سرویس‌ها", "درخواست جدیدی موجود نیست", walk.MsgBoxIconInformation)
+	chromium := edge.NewChromium()
+	chromium.DataPath = tempDir
+	chromium.SetGlobalPermission(edge.CoreWebView2PermissionStateDeny)
+	chromium.SetErrorCallback(func(err error) {
+		fmt.Fprintf(os.Stderr, "webview2: %v\n", err)
+	})
+	chromium.WebResourceRequestedCallback = func(req *edge.ICoreWebView2WebResourceRequest, args *edge.ICoreWebView2WebResourceRequestedEventArgs) {
+		reqURI, rerr := req.GetUri()
+		if rerr != nil {
 			return
 		}
-		var lines []string
-		lines = append(lines, "درخواست تازه‌ای در انتظار نیست. سرویس‌های تأییدشدهٔ این نشست:")
-		for _, item := range active {
-			lines = append(lines, "نام: ⁨"+item.Name+"⁩ · شناسه: ⁦"+item.ID+"⁩ · مقصد: ⁦"+item.Target.URL+item.Target.HealthPath+"⁩")
+		if isAllowedDesktopRequest(a.localURL, reqURI) {
+			return
 		}
-		walk.MsgBox(owner, "سرویس‌ها", strings.Join(lines, "\n"), walk.MsgBoxIconInformation)
+		if env := chromium.Environment(); env != nil {
+			if resp, cerr := env.CreateWebResourceResponse(nil, 403, "Forbidden", ""); cerr == nil {
+				defer resp.Release()
+				_ = args.PutResponse(resp)
+			}
+		}
+	}
+
+	if !chromium.Embed(a.hwnd) {
+		return false
+	}
+	a.chromium = chromium
+	a.hasWebView = true
+
+	// Lock down WebView2 settings to match macOS WKWebView security posture.
+	if settings, serr := chromium.GetSettings(); serr == nil && settings != nil {
+		_ = settings.PutIsStatusBarEnabled(false)
+		_ = settings.PutAreDevToolsEnabled(false)
+		_ = settings.PutAreHostObjectsAllowed(false)
+		_ = settings.PutAreDefaultScriptDialogsEnabled(false)
+	}
+	_ = chromium.PutIsGeneralAutofillEnabled(false)
+	_ = chromium.PutIsPasswordAutosaveEnabled(false)
+	_ = chromium.PutIsSwipeNavigationEnabled(false)
+	_ = chromium.AllowExternalDrag(false)
+	chromium.SetBackgroundColour(0xee, 0xf4, 0xf1, 0xff)
+	chromium.AddWebResourceRequestedFilter("*", edge.COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)
+	chromium.Resize()
+	chromium.Navigate(a.localURL)
+	return true
+}
+
+func (a *winDesktopApp) showWindow() {
+	if !a.hasWebView {
+		openDesktopBrowser(a.localURL)
 		return
 	}
-	for _, entry := range requests {
-		var dialog *walk.Dialog
-		var address, path *walk.LineEdit
-		var status *walk.Label
-		health := entry.Target.HealthPath
-		if health == "" {
-			health = "/"
+	if a.hwnd == 0 {
+		return
+	}
+	_, _, _ = procShowWindow.Call(a.hwnd, swRestore)
+	_, _, _ = procUpdateWindow.Call(a.hwnd)
+	_, _, _ = procSetForegroundWindow.Call(a.hwnd)
+	if a.chromium != nil {
+		_ = a.chromium.Show()
+		a.chromium.Resize()
+		a.chromium.Focus()
+	}
+}
+
+func (a *winDesktopApp) hideWindow() {
+	if a.hwnd == 0 {
+		return
+	}
+	if a.chromium != nil {
+		_ = a.chromium.Hide()
+	}
+	_, _, _ = procShowWindow.Call(a.hwnd, swHide)
+}
+
+func (a *winDesktopApp) startSelected() {
+	if a.controller == nil || a.quitting.Load() {
+		return
+	}
+	view := a.controller.view()
+	a.controller.apply("start", view.guiSettings, "", "", &view.ProfileID)
+	if h := a.hwndAtomic.Load(); h != 0 {
+		_, _, _ = procPostMessageW.Call(h, wmAppRefresh, 0, 0)
+		_, _, _ = procPostMessageW.Call(h, wmAppReload, 0, 0)
+	}
+}
+
+func (a *winDesktopApp) stopSelected() {
+	if a.controller == nil || a.quitting.Load() {
+		return
+	}
+	view := a.controller.view()
+	a.controller.apply("stop", view.guiSettings, "", "", nil)
+	if h := a.hwndAtomic.Load(); h != 0 {
+		_, _, _ = procPostMessageW.Call(h, wmAppRefresh, 0, 0)
+		_, _, _ = procPostMessageW.Call(h, wmAppReload, 0, 0)
+	}
+}
+
+func (a *winDesktopApp) reloadIfVisible() {
+	if !a.hasWebView || a.chromium == nil || a.hwnd == 0 {
+		return
+	}
+	if vis, _, _ := procIsWindowVisible.Call(a.hwnd); vis != 0 {
+		a.chromium.Navigate(a.localURL)
+	}
+}
+
+func (a *winDesktopApp) requestQuit() {
+	a.exitOnce.Do(func() {
+		a.quitting.Store(true)
+		if a.controller != nil {
+			view := a.controller.view()
+			a.controller.apply("exit", view.guiSettings, "", "", nil)
 		}
-		key := entry.Key
-		decide := func(approve bool) {
-			if err := svcs.Decide(key, approve); err != nil {
-				status.SetText(err.Error())
-				return
+		if a.cancel != nil {
+			a.cancel()
+		}
+	})
+}
+
+func (a *winDesktopApp) installTray() {
+	if a.hwnd == 0 {
+		return
+	}
+	nid := notifyIconDataW{
+		cbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),
+		hWnd:             a.hwnd,
+		uID:              1,
+		uFlags:           nifMessage | nifIcon | nifTip,
+		uCallbackMessage: wmAppTray,
+		hIcon:            a.icon,
+	}
+	copyUTF16Fixed(nid.szTip[:], desktopTitle)
+	if r, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid))); r != 0 {
+		a.trayInstalled = true
+		a.refreshTrayTooltip()
+	}
+}
+
+func (a *winDesktopApp) removeTray() {
+	if !a.trayInstalled || a.hwnd == 0 {
+		return
+	}
+	nid := notifyIconDataW{
+		cbSize: uint32(unsafe.Sizeof(notifyIconDataW{})),
+		hWnd:   a.hwnd,
+		uID:    1,
+	}
+	_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+	a.trayInstalled = false
+}
+
+func (a *winDesktopApp) refreshTrayTooltip() {
+	if !a.trayInstalled || a.hwnd == 0 || a.controller == nil {
+		return
+	}
+	tip := formatTrayTooltip(desktopTitle, a.controller.view())
+	nid := notifyIconDataW{
+		cbSize: uint32(unsafe.Sizeof(notifyIconDataW{})),
+		hWnd:   a.hwnd,
+		uID:    1,
+		uFlags: nifTip,
+	}
+	copyUTF16Fixed(nid.szTip[:], tip)
+	_, _, _ = procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+}
+
+func (a *winDesktopApp) showBalloon(title, body string) {
+	if !a.trayInstalled || a.hwnd == 0 {
+		return
+	}
+	nid := notifyIconDataW{
+		cbSize:      uint32(unsafe.Sizeof(notifyIconDataW{})),
+		hWnd:        a.hwnd,
+		uID:         1,
+		uFlags:      nifInfo,
+		dwInfoFlags: niifInfo,
+	}
+	copyUTF16Fixed(nid.szInfoTitle[:], title)
+	copyUTF16Fixed(nid.szInfo[:], body)
+	_, _, _ = procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+}
+
+func (a *winDesktopApp) showTrayMenu() {
+	if a.hwnd == 0 {
+		return
+	}
+	menu, _, _ := procCreatePopupMenu.Call()
+	if menu == 0 {
+		return
+	}
+	defer procDestroyMenu.Call(menu)
+
+	view := a.controller.view()
+	quitting := a.quitting.Load()
+	startFlags := uintptr(mfString)
+	if view.Operation != "" || quitting {
+		startFlags |= mfGrayed
+	}
+	stopFlags := uintptr(mfString)
+	if view.Operation != "running" || quitting {
+		stopFlags |= mfGrayed
+	}
+	exitFlags := uintptr(mfString)
+	if quitting {
+		exitFlags |= mfGrayed
+	}
+
+	appendMenuText(menu, mfString, trayCmdShow, "نمایش پنجره")
+	_, _, _ = procAppendMenuW.Call(menu, mfSeparator, 0, 0)
+	appendMenuText(menu, startFlags, trayCmdStart, "شروع")
+	appendMenuText(menu, stopFlags, trayCmdStop, "توقف")
+	_, _, _ = procAppendMenuW.Call(menu, mfSeparator, 0, 0)
+	appendMenuText(menu, exitFlags, trayCmdExit, "خروج (Exit)")
+
+	var pt winPoint
+	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	_, _, _ = procSetForegroundWindow.Call(a.hwnd)
+	cmd, _, _ := procTrackPopupMenu.Call(
+		menu,
+		tpmRightBtn|tpmReturnCmd|tpmNonotify,
+		uintptr(pt.x), uintptr(pt.y),
+		0, a.hwnd, 0,
+	)
+	_, _, _ = procPostMessageW.Call(a.hwnd, wmNull, 0, 0)
+
+	switch cmd {
+	case trayCmdShow:
+		a.showWindow()
+	case trayCmdStart:
+		a.startSelected()
+	case trayCmdStop:
+		a.stopSelected()
+	case trayCmdExit:
+		a.requestQuit()
+	}
+}
+
+func (a *winDesktopApp) cleanup() {
+	a.removeTray()
+	if a.chromium != nil {
+		a.chromium.ShuttingDown()
+		a.chromium = nil
+	}
+	if a.hwnd != 0 {
+		hwnd := a.hwnd
+		desktopAppsMu.Lock()
+		delete(desktopApps, hwnd)
+		desktopAppsMu.Unlock()
+		a.hwnd = 0
+		a.hwndAtomic.Store(0)
+		_, _, _ = procDestroyWindow.Call(hwnd)
+	}
+	if a.className != nil {
+		_, _, _ = procUnregisterClassW.Call(uintptr(unsafe.Pointer(a.className)), a.hInstance)
+		a.className = nil
+	}
+	if a.ownIcon && a.icon != 0 {
+		_, _, _ = procDestroyIcon.Call(a.icon)
+		a.icon = 0
+	}
+	if a.bgBrush != 0 {
+		_, _, _ = procDeleteObject.Call(a.bgBrush)
+		a.bgBrush = 0
+	}
+	if a.tempDataDir != "" {
+		removeDirBestEffort(a.tempDataDir)
+		a.tempDataDir = ""
+	}
+}
+
+func desktopWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
+	desktopAppsMu.RLock()
+	app := desktopApps[hwnd]
+	desktopAppsMu.RUnlock()
+	if app == nil {
+		ret, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
+		return ret
+	}
+
+	if app.taskbarMsg != 0 && msg == app.taskbarMsg {
+		app.trayInstalled = false
+		app.installTray()
+		return 0
+	}
+
+	switch msg {
+	case wmSize:
+		if app.hasWebView && app.chromium != nil {
+			app.chromium.Resize()
+		}
+		return 0
+	case wmMove, wmMoving:
+		if app.hasWebView && app.chromium != nil {
+			_ = app.chromium.NotifyParentWindowPositionChanged()
+		}
+		return 0
+	case wmDPIChanged:
+		if app.hasWebView && app.chromium != nil {
+			app.chromium.Resize()
+		}
+		return 0
+	case wmGetMinMaxInfo:
+		if lParam != 0 {
+			mmi := (*minMaxInfo)(*(*unsafe.Pointer)(unsafe.Pointer(&lParam)))
+			scale := windowDPIScale(hwnd)
+			mmi.ptMinTrackSize.x = int32(float64(minWinWidth) * scale)
+			mmi.ptMinTrackSize.y = int32(float64(minWinHeight) * scale)
+		}
+		return 0
+	case wmClose:
+		if !app.quitting.Load() && app.trayInstalled && app.hasWebView {
+			app.hideWindow()
+			if !app.trayNotified {
+				app.trayNotified = true
+				app.showBalloon(desktopTitle, "برنامه در نوار وظیفه (System Tray) فعال است. برای خروج کامل، روی آیکون کلیک راست کنید و «خروج (Exit)» را بزنید.")
 			}
-			dialog.Accept()
+			return 0
 		}
-		test := func() {
-			err := svcs.Test(g.ctx, key, address.Text(), path.Text())
-			for _, current := range svcs.Requests() {
-				if current.ID != entry.ID || current.Name != entry.Name || current.Kind != entry.Kind {
-					continue
-				}
-				key = current.Key
-				_ = address.SetText(current.Target.URL)
-				if current.Target.HealthPath != "" {
-					_ = path.SetText(current.Target.HealthPath)
-				}
-				if err != nil {
-					status.SetText(err.Error())
-					return
-				}
-				if current.Tested {
-					summary := strings.Join([]string{
-						"آزمون موفق بود. اتصال به این مقصد را تأیید می‌کنید؟",
-						"نام سرویس: ⁨" + current.Name + "⁩",
-						"پروتکل: ⁦" + current.Kind + "⁩",
-						"میزبان: ⁦" + current.Host() + "⁩",
-						"پورت: ⁦" + current.Port() + "⁩",
-						"مسیر سلامت: ⁦" + current.Target.HealthPath + "⁩",
-						"نشانی: ⁦" + current.Target.URL + "⁩",
-					}, "\n")
-					if walk.MsgBox(dialog, "تأیید مقصد", summary, walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) == walk.DlgCmdYes {
-						decide(true)
-					}
-				}
-				return
-			}
-			status.SetText("درخواست تغییر کرد. پنجره را دوباره باز کنید.")
+		app.requestQuit()
+		return 0
+	case wmQueryEndSession:
+		return 1
+	case wmEndSession:
+		if wParam != 0 {
+			app.requestQuit()
 		}
-		_, err := (gui.Dialog{AssignTo: &dialog, Title: "تأیید سرویس محلی", RightToLeftLayout: true, MinSize: gui.Size{Width: 480, Height: 290}, Layout: gui.VBox{}, Children: []gui.Widget{
-			gui.Composite{Layout: gui.Grid{Columns: 2}, Children: []gui.Widget{
-				gui.Label{Text: "نام سرویس"}, gui.Label{Text: "⁨" + entry.Name + "⁩"},
-				gui.Label{Text: "شناسهٔ سرویس"}, gui.Label{Text: "⁦" + entry.ID + "⁩"},
-				gui.Label{Text: "پروتکل"}, gui.Label{Text: "⁦" + entry.Kind + "⁩"},
-				gui.Label{Text: "نشانی محلی با پورت"}, gui.LineEdit{AssignTo: &address, Text: entry.Target.URL, CueBanner: entry.Kind + "://127.0.0.1:8080"},
-				gui.Label{Text: "مسیر سلامت"}, gui.LineEdit{AssignTo: &path, Text: health, CueBanner: "/health"},
-			}},
-			gui.Label{AssignTo: &status, Text: entry.Message},
-			gui.Composite{Layout: gui.HBox{MarginsZero: true}, Children: []gui.Widget{
-				gui.PushButton{Text: "آزمون و بررسی مقصد", OnClicked: test},
-				gui.PushButton{Text: "رد درخواست", OnClicked: func() { decide(false) }},
-			}},
-		}}).Run(owner)
-		if err != nil {
-			walk.MsgBox(owner, "خطا", "نمایش درخواست ممکن نشد", walk.MsgBoxIconError)
+		return 0
+	case wmAppTray:
+		switch uint32(lParam & 0xffff) {
+		case wmLButtonUp, ninBalloonUserClick:
+			app.showWindow()
+		case wmRButtonUp, wmContextMenu:
+			app.showTrayMenu()
 		}
+		return 0
+	case wmAppActivate:
+		app.showWindow()
+		return 0
+	case wmAppRefresh:
+		app.refreshTrayTooltip()
+		return 0
+	case wmAppReload:
+		app.reloadIfVisible()
+		return 0
+	case wmAppQuit:
+		app.removeTray()
+		if app.chromium != nil {
+			app.chromium.ShuttingDown()
+			_ = app.chromium.Hide()
+			app.chromium = nil
+		}
+		desktopAppsMu.Lock()
+		delete(desktopApps, hwnd)
+		desktopAppsMu.Unlock()
+		app.hwnd = 0
+		app.hwndAtomic.Store(0)
+		_, _, _ = procDestroyWindow.Call(hwnd)
+		_, _, _ = procPostQuitMessage.Call(0)
+		return 0
+	case wmDestroy:
+		_, _, _ = procPostQuitMessage.Call(0)
+		return 0
+	}
+
+	ret, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
+	return ret
+}
+
+// isAllowedDesktopRequest enforces the same local-only navigation boundary as
+// macOS WKWebView: only the ephemeral loopback GUI page and its embedded font
+// assets on the exact same host and nonce path are allowed.
+func isAllowedDesktopRequest(allowedBaseURL, reqURL string) bool {
+	base, err := url.Parse(allowedBaseURL)
+	if err != nil || base.Scheme != "http" || base.Host == "" || base.Path == "" {
+		return false
+	}
+	req, err := url.Parse(reqURL)
+	if err != nil || req.Scheme != "http" || req.Host != base.Host || req.User != nil || req.RawQuery != "" {
+		return false
+	}
+	escaped := req.EscapedPath()
+	return escaped == base.Path ||
+		escaped == base.Path+"estedad.ttf" ||
+		escaped == base.Path+"font-license.txt" ||
+		escaped == base.Path+"gui.js" ||
+		escaped == base.Path+"state"
+}
+
+func formatTrayTooltip(title string, view guiView) string {
+	statusText := view.TunnelLabel
+	switch view.Operation {
+	case "stopping":
+		statusText = "در حال توقف"
+	case "enrolling":
+		if view.PairingCode != "" {
+			statusText = "منتظر تأیید کد تطبیق در داشبورد"
+		} else {
+			statusText = "در حال ثبت یا بازیابی"
+		}
+	}
+	if statusText == "" {
+		statusText = "متوقف"
+	}
+	return fmt.Sprintf("%s — %s (فعال: %d)", title, statusText, view.ActiveCount)
+}
+
+func copyUTF16Fixed(dst []uint16, s string) {
+	if len(dst) == 0 {
+		return
+	}
+	encoded := utf16.Encode([]rune(s))
+	limit := len(dst) - 1
+	if len(encoded) > limit {
+		encoded = encoded[:limit]
+	}
+	copy(dst, encoded)
+	dst[len(encoded)] = 0
+}
+
+func appendMenuText(menu uintptr, flags uintptr, id uintptr, text string) {
+	ptr, err := windows.UTF16PtrFromString(text)
+	if err != nil {
+		return
+	}
+	_, _, _ = procAppendMenuW.Call(menu, flags, id, uintptr(unsafe.Pointer(ptr)))
+}
+
+func showMessageBox(title, body string, flags uint32) {
+	tPtr, _ := windows.UTF16PtrFromString(title)
+	bPtr, _ := windows.UTF16PtrFromString(body)
+	_, _, _ = procMessageBoxW.Call(0, uintptr(unsafe.Pointer(bPtr)), uintptr(unsafe.Pointer(tPtr)), uintptr(mbOK|flags))
+}
+
+func windowDPIScale(hwnd uintptr) float64 {
+	if hwnd != 0 && procGetDpiForWindow.Find() == nil {
+		if dpi, _, _ := procGetDpiForWindow.Call(hwnd); dpi >= 96 {
+			return float64(dpi) / 96.0
+		}
+	}
+	return 1.0
+}
+
+func centeredWindowRect(width, height int32) (x, y, w, h int32) {
+	var work winRect
+	if r, _, _ := procSystemParametersInfoW.Call(spiGetWorkArea, 0, uintptr(unsafe.Pointer(&work)), 0); r != 0 {
+		workW := work.right - work.left
+		workH := work.bottom - work.top
+		if width > workW-40 && workW > 400 {
+			width = workW - 40
+		}
+		if height > workH-40 && workH > 400 {
+			height = workH - 40
+		}
+		return work.left + (workW-width)/2, work.top + (workH-height)/2, width, height
+	}
+	return 100, 100, width, height
+}
+
+func createMatricaHICON() (uintptr, bool) {
+	pngBytes := desktopIconPNG()
+	if len(pngBytes) > 0 {
+		icon, _, _ := procCreateIconFromResEx.Call(
+			uintptr(unsafe.Pointer(&pngBytes[0])),
+			uintptr(len(pngBytes)),
+			1, // fIcon = TRUE
+			0x00030000,
+			32, 32,
+			0, // LR_DEFAULTCOLOR
+		)
+		if icon != 0 {
+			return icon, true
+		}
+	}
+	fallback, _, _ := procLoadIconW.Call(0, idiApplication)
+	return fallback, false
+}
+
+func desktopIconPNG() []byte {
+	const size = 32
+	img := image.NewNRGBA(image.Rect(0, 0, size, size))
+	bg := color.NRGBA{R: 0x20, G: 0x58, B: 0x49, A: 0xff}
+	fg := color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff}
+	for y := 2; y < size-2; y++ {
+		for x := 2; x < size-2; x++ {
+			img.SetNRGBA(x, y, bg)
+		}
+	}
+	// Simple "M" glyph matching Matrica's brand tray icon.
+	for y := 9; y <= 22; y++ {
+		for dx := 0; dx < 3; dx++ {
+			img.SetNRGBA(8+dx, y, fg)
+			img.SetNRGBA(21+dx, y, fg)
+		}
+	}
+	for i := 0; i < 6; i++ {
+		for dx := 0; dx < 2; dx++ {
+			img.SetNRGBA(10+i+dx, 10+i, fg)
+			img.SetNRGBA(20-i+dx, 10+i, fg)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return nil
+	}
+	return buf.Bytes()
+}
+
+func removeDirBestEffort(dir string) {
+	for range 6 {
+		if err := os.RemoveAll(dir); err == nil {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }

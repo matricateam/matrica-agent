@@ -904,3 +904,74 @@ func TestGUIHeadlessPairingExpiredResetsState(t *testing.T) {
 		t.Fatalf("unexpected error message on expiry: %q", view.Message)
 	}
 }
+
+func TestGUIStatePollingAndNoJumpScript(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	gui := &agentGUI{
+		ctx: ctx, runner: run, now: time.Now, store: &credstore.Store{Dir: t.TempDir()},
+		host: "127.0.0.1:8080", path: "/test-key/",
+	}
+	base := "http://" + gui.host + gui.path
+
+	// Serve gui.js only on the matching local host and nonce path.
+	jsResp := httptest.NewRecorder()
+	gui.ServeHTTP(jsResp, httptest.NewRequest(http.MethodGet, base+"gui.js", nil))
+	if jsResp.Code != http.StatusOK || !strings.Contains(jsResp.Header().Get("Content-Type"), "javascript") {
+		t.Fatalf("gui.js response = %d %q", jsResp.Code, jsResp.Header().Get("Content-Type"))
+	}
+	foreignJS := httptest.NewRecorder()
+	gui.ServeHTTP(foreignJS, httptest.NewRequest(http.MethodGet, "http://other.example"+gui.path+"gui.js", nil))
+	if foreignJS.Code != http.StatusNotFound {
+		t.Fatalf("foreign host gui.js response = %d", foreignJS.Code)
+	}
+
+	readState := func() (string, bool, string) {
+		w := httptest.NewRecorder()
+		gui.ServeHTTP(w, httptest.NewRequest(http.MethodGet, base+"state", nil))
+		if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("state response = %d cache=%q", w.Code, w.Header().Get("Cache-Control"))
+		}
+		var payload struct {
+			V    string `json:"v"`
+			Auto bool   `json:"auto"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("invalid state json: %v", err)
+		}
+		return payload.V, payload.Auto, w.Body.String()
+	}
+
+	v1, auto1, _ := readState()
+	v2, auto2, _ := readState()
+	if v1 == "" || v1 != v2 || auto1 || auto2 {
+		t.Fatalf("idle state unstable: v1=%q v2=%q auto1=%v auto2=%v", v1, v2, auto1, auto2)
+	}
+
+	// Simulate entering headless pairing: state hash must change and stay stable
+	// while waiting so the browser does not jump/reload every 2 seconds.
+	gui.mu.Lock()
+	rt := gui.sessionLocked(gui.profileID)
+	rt.operation = "enrolling"
+	rt.pairingCode = "ABCD-2345"
+	gui.mu.Unlock()
+
+	vPair1, autoPair, raw := readState()
+	vPair2, _, _ := readState()
+	if !autoPair || vPair1 == v1 || vPair1 != vPair2 {
+		t.Fatalf("pairing state check failed: v1=%q vPair1=%q vPair2=%q auto=%v", v1, vPair1, vPair2, autoPair)
+	}
+	if strings.Contains(raw, "ABCD-2345") {
+		t.Fatalf("state endpoint should only return opaque hash, got %q", raw)
+	}
+
+	pageResp := httptest.NewRecorder()
+	gui.ServeHTTP(pageResp, httptest.NewRequest(http.MethodGet, base, nil))
+	html := pageResp.Body.String()
+	if !strings.Contains(html, `<noscript><meta http-equiv="refresh" content="2"></noscript>`) {
+		t.Fatal("expected meta refresh inside <noscript> fallback to prevent periodic page jumps")
+	}
+	if !strings.Contains(html, `<script src="./gui.js" defer></script>`) {
+		t.Fatal("expected deferred same-origin gui.js script")
+	}
+}
