@@ -97,11 +97,12 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 		profileName, dataDir                                     *walk.LineEdit
 		autoConnect                                              *walk.CheckBox
 		selectProfile, createProfile, saveProfile, deleteProfile *walk.PushButton
-		node, token                                              *walk.LineEdit
-		credential, state, serviceHealth, message                *walk.Label
-		enrollmentHint                                           *walk.Label
-		enroll, recoverNode, resetCred                           *walk.PushButton
-		start, stop, exit                                        *walk.PushButton
+		node, token, pairingCodeEdit                                           *walk.LineEdit
+		pairingBox                                                             *walk.Composite
+		credential, state, serviceHealth, message                              *walk.Label
+		enrollmentHint, pairingMeta                                            *walk.Label
+		enroll, enrollHeadless, copyPairing, cancelEnroll, recoverNode, resetCred *walk.PushButton
+		start, stop, exit                                                      *walk.PushButton
 	)
 	exiting := false
 	quitting := false
@@ -113,7 +114,11 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 		case "stopping":
 			statusText = "در حال توقف"
 		case "enrolling":
-			statusText = "در حال ثبت یا بازیابی"
+			if view.PairingCode != "" {
+				statusText = "منتظر تأیید کد تطبیق در داشبورد"
+			} else {
+				statusText = "در حال ثبت یا بازیابی"
+			}
 		}
 		if view.TunnelStatus.TunnelID != "" && view.TunnelStatus.Phase == agent.PhaseConnected {
 			statusText += "  ·  " + view.TunnelStatus.TunnelID
@@ -139,11 +144,34 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 		_ = openProfile.SetText(view.ProfileName)
 		idle := view.Operation == "" && !exiting
 		running := view.Operation == "running" && !exiting
+		enrolling := view.Operation == "enrolling" && !exiting
+		hasPairing := view.PairingCode != ""
 		start.SetEnabled(idle)
 		if trayStart != nil {
 			_ = trayStart.SetEnabled(idle)
 		}
 		enroll.SetEnabled(idle && view.Node == "")
+		enrollHeadless.SetEnabled(idle && view.Node == "")
+		pairingBox.SetVisible(enrolling || hasPairing)
+		wantCode := view.PairingCode
+		if wantCode == "" && enrolling {
+			wantCode = "در حال دریافت کد…"
+		}
+		if pairingCodeEdit.Text() != wantCode {
+			_ = pairingCodeEdit.SetText(wantCode)
+		}
+		copyPairing.SetEnabled(hasPairing && !exiting)
+		cancelEnroll.SetEnabled(enrolling)
+		pairingMeta.SetVisible(hasPairing)
+		if hasPairing {
+			meta := "کد را در داشبورد تأیید کنید تا دستگاه خودکار ثبت شود."
+			if view.PairingExpiresAt != nil && !view.PairingExpiresAt.IsZero() {
+				meta += " مهلت تا " + view.PairingExpiresAt.UTC().Format(time.RFC3339)
+			}
+			if pairingMeta.Text() != meta {
+				_ = pairingMeta.SetText(meta)
+			}
+		}
 		enrollmentHint.SetVisible(view.Node != "")
 		recoverNode.SetEnabled(idle)
 		resetCred.SetEnabled(idle && view.Node != "")
@@ -248,9 +276,22 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 			_ = resource.SetText(dialog.FilePath)
 		}
 	}
+	copyPairingCode := func() {
+		code := controller.view().PairingCode
+		if code == "" {
+			return
+		}
+		if err := walk.Clipboard().SetText(code); err != nil {
+			controller.setMessage("کپی کد تطبیق ممکن نشد.")
+			refresh()
+			return
+		}
+		controller.setMessage("کد تطبیق کپی شد. آن را در داشبورد تأیید کنید.")
+		refresh()
+	}
 	layout := gui.MainWindow{
-		AssignTo: &window, Title: title, Size: gui.Size{Width: 740, Height: 780},
-		MinSize: gui.Size{Width: 620, Height: 700}, RightToLeftLayout: true,
+		AssignTo: &window, Title: title, Size: gui.Size{Width: 740, Height: 820},
+		MinSize: gui.Size{Width: 620, Height: 720}, RightToLeftLayout: true,
 		Font: gui.Font{Family: font, PointSize: 10}, Layout: gui.VBox{},
 		Children: []gui.Widget{
 			gui.GroupBox{Title: "پروفایل‌های محلی", Layout: gui.Grid{Columns: 2}, Children: []gui.Widget{
@@ -281,16 +322,24 @@ func runDesktopWindow(args []string, ready func(*walk.MainWindow, func(), func()
 			}},
 			gui.GroupBox{Title: "ثبت یا بازیابی دستگاه", Layout: gui.Grid{Columns: 2}, Children: []gui.Widget{
 				gui.Label{Text: "نشانی Control Plane"}, gui.LineEdit{AssignTo: &control, Text: settings.Control, CueBanner: "https://control.example.test"},
-				gui.Label{Text: "توکن ثبت یا بازیابی"}, gui.LineEdit{AssignTo: &token, PasswordMode: true},
+				gui.Label{Text: "توکن ثبت یا بازیابی"}, gui.LineEdit{AssignTo: &token, PasswordMode: true, CueBanner: "برای ثبت با کد تطبیق لازم نیست"},
 				gui.Label{Text: "شناسهٔ دستگاه برای بازیابی"}, gui.LineEdit{AssignTo: &node, CueBanner: "در صورت نبود اعتبار قبلی"},
 				gui.PushButton{AssignTo: &enroll, Text: "ثبت با توکن", OnClicked: func() { act("enroll") }},
+				gui.PushButton{AssignTo: &enrollHeadless, Text: "ثبت با کد تطبیق", OnClicked: func() { act("enroll-headless") }},
+				gui.Composite{AssignTo: &pairingBox, ColumnSpan: 2, Visible: false, Layout: gui.HBox{MarginsZero: true}, Children: []gui.Widget{
+					gui.Label{Text: "کد تطبیق"},
+					gui.LineEdit{AssignTo: &pairingCodeEdit, ReadOnly: true},
+					gui.PushButton{AssignTo: &copyPairing, Text: "کپی کد", OnClicked: copyPairingCode},
+					gui.PushButton{AssignTo: &cancelEnroll, Text: "لغو ثبت", OnClicked: func() { act("cancel-enroll") }},
+				}},
+				gui.Label{AssignTo: &pairingMeta, ColumnSpan: 2, Visible: false},
 				gui.PushButton{AssignTo: &recoverNode, Text: "بازیابی", OnClicked: func() { act("recover") }},
-				gui.Label{AssignTo: &enrollmentHint, ColumnSpan: 2, Text: "این دستگاه ثبت شده است. برای اعتبار تازه از «بازیابی»، یا پس از حذف در پنل از «پاک کردن اعتبار محلی» استفاده کنید."},
-				gui.PushButton{AssignTo: &resetCred, ColumnSpan: 2, Text: "پاک کردن اعتبار محلی (ثبت جدید)", OnClicked: func() {
+				gui.PushButton{AssignTo: &resetCred, Text: "پاک کردن اعتبار محلی (ثبت جدید)", OnClicked: func() {
 					if walk.MsgBox(window, title, "اعتبار محلی این دستگاه پاک شود تا بتوانید دوباره ثبت کنید؟", walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) == walk.DlgCmdYes {
 						act("reset")
 					}
 				}},
+				gui.Label{AssignTo: &enrollmentHint, ColumnSpan: 2, Text: "این دستگاه ثبت شده است. برای اعتبار تازه از «بازیابی»، یا پس از حذف در پنل از «پاک کردن اعتبار محلی» استفاده کنید."},
 			}},
 			gui.Label{AssignTo: &message, Text: " ", MinSize: gui.Size{Height: 25}},
 			gui.VSpacer{},
