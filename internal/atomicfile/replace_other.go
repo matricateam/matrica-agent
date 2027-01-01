@@ -17,3 +17,7 @@ func Replace(from, to string) error {
 	}
 	return nil
 }
+
+func Read(path string) ([]byte, error) {
+	return os.ReadFile(path)
+}

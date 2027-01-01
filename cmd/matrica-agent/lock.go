@@ -115,7 +115,7 @@ func clearRuntimeStatus(profileDir string) {
 
 func readRuntimeStatus(catalogDir, profileDir, nodeID string) (agent.TunnelStatus, bool) {
 	running := isProfileLocked(profileDir)
-	data, err := os.ReadFile(filepath.Join(profileDir, runtimeStatusFile))
+	data, err := atomicfile.Read(filepath.Join(profileDir, runtimeStatusFile))
 	if err != nil {
 		if running {
 			return agent.TunnelStatus{Phase: agent.PhaseConnecting}, true
