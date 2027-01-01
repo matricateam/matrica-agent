@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  {{if .AutoRefresh}}<meta http-equiv="refresh" content="2">{{end}}
+  {{if .AutoRefresh}}<noscript><meta http-equiv="refresh" content="2"></noscript>{{end}}
   <title>Matrica Agent</title>
   <style>
     @font-face { font-family: Estedad; src: url("./estedad.ttf") format("truetype"); font-weight: 100 900; font-display: swap; }
@@ -43,8 +43,9 @@
     .hint { margin: .45rem 0 0; font-size: .9rem; color: #47625b; }
     pre.diag { direction: ltr; text-align: left; background: #f6faf8; border: 1px solid #d5e0dc; border-radius: 8px; padding: .85rem; overflow-x: auto; font-size: .85rem; line-height: 1.5; margin: .75rem 0 0; }
   </style>
+  <script src="./gui.js" defer></script>
 </head>
-<body>
+<body data-state="{{.StateHash}}" data-auto="{{if .AutoRefresh}}1{{else}}0{{end}}" data-pairing="{{.PairingCode}}">
 <main>
   <h1><bdi dir="ltr">Matrica Agent</bdi></h1>
 
@@ -95,7 +96,7 @@
   </section>
 
   {{if .PairingCode}}
-  <section class="pairing-card" aria-labelledby="pairing">
+  <section id="pairing-section" class="pairing-card" aria-labelledby="pairing">
     <h2 id="pairing">کد تطبیق دستگاه (تأیید در داشبورد)</h2>
     <p>این کد را در داشبورد ماتریکا وارد و تأیید کنید تا دستگاه بدون نیاز به توکن به‌طور خودکار ثبت شود:</p>
     <div class="pairing-code" dir="ltr"><code>{{.PairingCode}}</code></div>
@@ -106,6 +107,7 @@
     <form method="post" action="{{.Path}}" autocomplete="off">
       <input type="hidden" name="current_profile" value="{{.ProfileID}}">
       <div class="actions">
+        <button id="copy-pairing-btn" type="button" class="primary" hidden>کپی کد تطبیق</button>
         <button name="action" value="cancel-enroll">لغو ثبت با کد تطبیق</button>
       </div>
     </form>

@@ -25,6 +25,8 @@ func TestAllowedDesktopRequest(t *testing.T) {
 		base,
 		base + "estedad.ttf",
 		base + "font-license.txt",
+		base + "gui.js",
+		base + "state",
 	}
 	for _, u := range allowed {
 		if !isAllowedDesktopRequest(base, u) {

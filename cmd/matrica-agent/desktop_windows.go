@@ -918,7 +918,9 @@ func isAllowedDesktopRequest(allowedBaseURL, reqURL string) bool {
 	escaped := req.EscapedPath()
 	return escaped == base.Path ||
 		escaped == base.Path+"estedad.ttf" ||
-		escaped == base.Path+"font-license.txt"
+		escaped == base.Path+"font-license.txt" ||
+		escaped == base.Path+"gui.js" ||
+		escaped == base.Path+"state"
 }
 
 func formatTrayTooltip(title string, view guiView) string {
