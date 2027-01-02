@@ -1,0 +1,51 @@
+name: Export Gitea offline migration
+on:
+  push:
+    branches:
+      - migration/bundle-export-20270102
+    paths:
+      - .github/workflows/migration-metadata-export.yml
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Dump repository with native Gitea migration exporter
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p work output
+          printf '[database]\nDB_TYPE = sqlite3\nPATH = /work/gitea.db\n[security]\nINSTALL_LOCK = true\n' > work/app.ini
+          docker run --rm --entrypoint /bin/sh --user "$(id -u):$(id -g)" -e HOME=/work -e GH_TOKEN -v "$PWD/work:/work" gitea/gitea:latest -ec '
+            /usr/local/bin/gitea --version
+            exec /usr/local/bin/gitea --work-path /work --config /work/app.ini dump-repo --git_service github --repo_dir /work/dump --clone_addr https://github.com/matricateam/matrica-agent.git --auth_token "$GH_TOKEN" --owner_name matricateam --repo_name matrica-agent --units issues,labels,milestones,pull_requests,comments,releases,release_assets
+          '
+          root=work/dump/matricateam/matrica-agent
+          test -f "$root/repo.yml"
+          git -C "$root/git" update-ref -d refs/heads/migration/bundle-export-20270102
+          git -C "$root/git" config --remove-section remote.origin || true
+          git -C "$root/git" symbolic-ref HEAD refs/heads/main
+          sed -i 's/^is_private:.*/is_private: false/' "$root/repo.yml"
+          python3 - <<'PY'
+          import os, pathlib
+          p=pathlib.Path('work/dump/matricateam/matrica-agent')
+          token=os.environ['GH_TOKEN'].encode()
+          for f in p.rglob('*'):
+              if f.is_file() and token in f.read_bytes():
+                  raise SystemExit('Credential found in export; refusing upload')
+          PY
+          tar -C work/dump -czf output/matrica-agent-gitea-dump.tar.gz matricateam/matrica-agent
+          (cd output && sha256sum matrica-agent-gitea-dump.tar.gz > SHA256SUMS)
+      - name: Upload private migration archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrica-agent-gitea-metadata
+          path: output/
+          if-no-files-found: error
+          retention-days: 3
