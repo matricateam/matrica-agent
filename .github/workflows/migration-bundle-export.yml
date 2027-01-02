@@ -1,0 +1,37 @@
+name: Export Git bundle (temporary migration)
+on:
+  push:
+    branches:
+      - migration/bundle-export-20270102
+    paths:
+      - .github/workflows/migration-bundle-export.yml
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Fetch branches and tags into an isolated bare repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init --bare snapshot.git
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -C snapshot.git -c "http.extraHeader=Authorization: Basic $auth" fetch --no-tags "https://github.com/${GITHUB_REPOSITORY}.git" '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
+          git -C snapshot.git update-ref -d refs/heads/migration/bundle-export-20270102
+          mkdir -p export
+          git -C snapshot.git bundle create "$PWD/export/matrica-agent.bundle" --branches --tags
+          git -C snapshot.git bundle verify "$PWD/export/matrica-agent.bundle"
+          git bundle list-heads export/matrica-agent.bundle > export/refs.txt
+          (cd export && sha256sum matrica-agent.bundle > SHA256SUMS)
+      - name: Upload bundle privately to repository Actions artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrica-agent-git-bundle
+          path: export/
+          if-no-files-found: error
+          retention-days: 3
